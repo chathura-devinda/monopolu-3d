@@ -1,4 +1,121 @@
 const ROOM_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const CLIENT_ID_KEY = 'monopolu3d_client_id_v1';
+const ROOM_SESSION_KEY = 'monopolu3d_room_session_v1';
+const PHONE_SESSION_KEY = 'monopolu_phone_session_v2';
+const TAB_ACTIVE_KEY = 'monopolu3d_tab_active_v1';
+const SESSION_MAX_AGE_MS = 6 * 60 * 60 * 1000; // 6 hours
+
+let memoryClientId = null;
+
+function safeGet(storage, key) {
+  try {
+    return storage?.getItem(key) || null;
+  } catch {
+    return null;
+  }
+}
+
+function safeSet(storage, key, val) {
+  try {
+    storage?.setItem(key, val);
+  } catch {
+    // Ignore Safari Private Browsing / quota errors
+  }
+}
+
+function safeRemove(storage, key) {
+  try {
+    storage?.removeItem(key);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getOrCreateClientId() {
+  if (typeof window === 'undefined') return 'server';
+  let id = safeGet(window.localStorage, CLIENT_ID_KEY) || safeGet(window.sessionStorage, CLIENT_ID_KEY) || memoryClientId;
+  if (!id) {
+    id = `cid_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    memoryClientId = id;
+    safeSet(window.localStorage, CLIENT_ID_KEY, id);
+    safeSet(window.sessionStorage, CLIENT_ID_KEY, id);
+  }
+  return id;
+}
+
+export function saveRoomSession(session) {
+  if (typeof window === 'undefined' || !session?.roomCode) return;
+  const payload = JSON.stringify({ ...session, updatedAt: Date.now() });
+  safeSet(window.localStorage, ROOM_SESSION_KEY, payload);
+}
+
+export function loadRoomSession() {
+  if (typeof window === 'undefined') return null;
+  const raw = safeGet(window.localStorage, ROOM_SESSION_KEY);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed?.roomCode || Date.now() - (parsed.updatedAt || 0) > SESSION_MAX_AGE_MS) {
+      safeRemove(window.localStorage, ROOM_SESSION_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function clearRoomSession() {
+  if (typeof window === 'undefined') return;
+  safeRemove(window.localStorage, ROOM_SESSION_KEY);
+}
+
+export function savePhoneSession(session) {
+  if (typeof window === 'undefined' || !session?.roomCode) return;
+  const payload = JSON.stringify({ ...session, updatedAt: Date.now() });
+  safeSet(window.localStorage, PHONE_SESSION_KEY, payload);
+  safeSet(window.sessionStorage, PHONE_SESSION_KEY, payload);
+}
+
+export function loadPhoneSession(expectedRoomCode = '') {
+  if (typeof window === 'undefined') return null;
+  const raw = safeGet(window.sessionStorage, PHONE_SESSION_KEY) || safeGet(window.localStorage, PHONE_SESSION_KEY);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed?.roomCode || Date.now() - (parsed.updatedAt || 0) > SESSION_MAX_AGE_MS) {
+      clearPhoneSession();
+      return null;
+    }
+    if (expectedRoomCode && parsed.roomCode.toUpperCase() !== expectedRoomCode.toUpperCase()) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function clearPhoneSession() {
+  if (typeof window === 'undefined') return;
+  safeRemove(window.localStorage, PHONE_SESSION_KEY);
+  safeRemove(window.sessionStorage, PHONE_SESSION_KEY);
+}
+
+export function setTabActiveMode(mode) {
+  if (typeof window === 'undefined') return;
+  safeSet(window.sessionStorage, TAB_ACTIVE_KEY, mode);
+}
+
+export function getTabActiveMode() {
+  if (typeof window === 'undefined') return null;
+  return safeGet(window.sessionStorage, TAB_ACTIVE_KEY);
+}
+
+export function clearTabActiveMode() {
+  if (typeof window === 'undefined') return;
+  safeRemove(window.sessionStorage, TAB_ACTIVE_KEY);
+}
 
 export function generateRoomCode() {
   let code = '';

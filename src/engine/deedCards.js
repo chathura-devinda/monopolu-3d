@@ -5,6 +5,8 @@ const CARD_W = 1.06;
 const CARD_H = 1.44;
 const CARD_T = 0.018;
 const COLUMN = 1.15;
+const OWNER_GAP = 0.45; // between two players on the same side
+const MAX_ROW = 12.4; // widest row, first card's middle to the last's
 const NAME_STRIP = 0.37; // how much of a covered card stays visible
 const TABLE_Y = -0.322;
 const EDGE = 6.95; // just clear of the board's wooden frame
@@ -187,17 +189,32 @@ export class DeedTable {
     const spots = {};
     this.nearReach = 0;
 
+    // With more than four players, people sharing a side lay their deeds next to each other
+    const sides = seats.map((turn) => ({ turn, stacks: [] }));
     players.forEach((player, idx) => {
-      const turn = seats[(idx - first + players.length) % players.length % seats.length];
-      const stacks = GROUP_ORDER.map((group) =>
-        BOARD_SPACES.filter((s) => isOwnable(s) && s.group === group && properties[s.id]?.ownerId === player.id)
-      ).filter((stack) => stack.length);
+      const { stacks } = sides[((idx - first + players.length) % players.length) % seats.length];
+      GROUP_ORDER.forEach((group) => {
+        const spaces = BOARD_SPACES.filter(
+          (s) => isOwnable(s) && s.group === group && properties[s.id]?.ownerId === player.id
+        );
+        if (spaces.length) stacks.push({ ownerId: player.id, spaces });
+      });
+    });
 
-      stacks.forEach((stack, column) => {
-        stack.forEach((space, depth) => {
+    sides.forEach(({ turn, stacks }) => {
+      let width = 0;
+      stacks.forEach((stack, i) => {
+        if (i) width += stacks[i - 1].ownerId === stack.ownerId ? COLUMN : COLUMN + OWNER_GAP;
+        stack.x = width;
+      });
+      const squeeze = Math.min(1, MAX_ROW / (width || 1));
+
+      stacks.forEach(({ ownerId, spaces, x }, column) => {
+        spaces.forEach((space, depth) => {
           const local = new THREE.Vector3(
-            (column - (stacks.length - 1) / 2) * COLUMN,
-            TABLE_Y + CARD_T / 2 + depth * (CARD_T + 0.004),
+            (x - width / 2) * squeeze,
+            // Squeezed columns overlap, so each lies a little above the one before
+            TABLE_Y + CARD_T / 2 + depth * (CARD_T + 0.004) + (squeeze < 1 ? column * 0.003 : 0),
             EDGE + CARD_H / 2 + depth * NAME_STRIP
           );
           if (turn === 0) this.nearReach = Math.max(this.nearReach, local.z + CARD_H / 2);
@@ -205,7 +222,7 @@ export class DeedTable {
           const askew = (((space.id * 37) % 11) - 5) * 0.0045;
           const quat = new THREE.Quaternion().setFromAxisAngle(UP, turn + askew);
           if (properties[space.id].mortgaged) quat.multiply(FACE_DOWN);
-          spots[space.id] = { ownerId: player.id, pos: local.applyAxisAngle(UP, turn), quat };
+          spots[space.id] = { ownerId, pos: local.applyAxisAngle(UP, turn), quat };
         });
       });
     });

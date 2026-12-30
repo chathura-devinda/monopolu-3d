@@ -64,9 +64,22 @@ import {
 } from './game/aiEngine';
 import { soundEngine } from './game/soundEngine';
 import { buzz } from './game/haptics';
-import { buildRoomWsUrl, generateRoomCode } from './game/network';
+import {
+  buildRoomWsUrl,
+  clearRoomSession,
+  clearTabActiveMode,
+  generateRoomCode,
+  getDefaultWsUrl,
+  getOrCreateClientId,
+  getTabActiveMode,
+  loadPhoneSession,
+  loadRoomSession,
+  saveRoomSession,
+  setTabActiveMode
+} from './game/network';
 import DeedCard from './components/DeedCard';
 import LobbyModal from './components/LobbyModal';
+import StartScreen from './components/StartScreen';
 import { computeMVPAwards } from './components/StatsModal';
 import QRJoinPanel from './components/QRJoinPanel';
 
@@ -85,13 +98,22 @@ const FULL_SHAKE_MS = 1300;
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const QUICK_TAUNTS = [
+  '🎲 Your turn!',
+  '🤝 Trade?',
   '💸 Pay up!',
-  '😂 Haha!',
-  '😱 Oh no!',
-  '🤝 Deal?',
-  '🔥 Monopoly!',
-  '👑 Bow down!'
+  '👏 Nice roll!',
+  '😬 Ouch!',
+  '🏆 GG!'
 ];
+
+function formatTimeShort(ts) {
+  if (!ts) return '';
+  try {
+    return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return '';
+  }
+}
 
 const THEMES = [
   { id: 'casino', label: 'Casino' },
@@ -99,7 +121,7 @@ const THEMES = [
   { id: 'daylight', label: 'Day' }
 ];
 
-function DesktopHostApp() {
+function DesktopHostApp({ onOpenPhoneController }) {
   const canvasRef = useRef(null);
   const sceneRef = useRef(null);
   const wsRef = useRef(null);
@@ -116,6 +138,8 @@ function DesktopHostApp() {
   const phoneQueueRef = useRef([]);
   const [busy, setBusy] = useState(false);
   const [diceShown, setDiceShown] = useState([1, 1]);
+  const [preGameScreen, setPreGameScreen] = useState('start'); // 'start' | 'lobby'
+  const [lobbyInit, setLobbyInit] = useState({ mode: 'qr', edition: 'classic' });
 
   const [showQRModal, setShowQRModal] = useState(false);
   const [savedMatch, setSavedMatch] = useState(() => {
@@ -137,7 +161,15 @@ function DesktopHostApp() {
   const [showStats, setShowStats] = useState(false);
   const [showTaunts, setShowTaunts] = useState(false);
   const [showExitConfirm, setShowExitConfirm] = useState(false);
+  const [showLog, setShowLog] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth > 1100 : true
+  );
   const [chatText, setChatText] = useState('');
+  const [chatTargetId, setChatTargetId] = useState('');
+  const [chatMessages, setChatMessages] = useState([]);
+  const [logFilter, setLogFilter] = useState('all'); // 'all' | 'chat' | 'deals'
+  const [unreadChatCount, setUnreadChatCount] = useState(0);
+  const showLogRef = useRef(true);
 
   const [muted, setMuted] = useState(false);
   const [musicOn, setMusicOn] = useState(false);
@@ -152,6 +184,15 @@ function DesktopHostApp() {
   const [onlineRoom, setOnlineRoom] = useState(null);
   const [onlinePlayers, setOnlinePlayers] = useState([]);
   const [onlineStatus, setOnlineStatus] = useState('');
+  const [wsConnected, setWsConnected] = useState(false);
+  const [savedRoomSession, setSavedRoomSession] = useState(() => loadRoomSession());
+
+  const clientIdRef = useRef(getOrCreateClientId());
+  const activeSessionMetaRef = useRef(null);
+  const manualRoomLeaveRef = useRef(false);
+  const wsReconnectTimerRef = useRef(null);
+  const wsReconnectAttemptRef = useRef(0);
+  const lastWsPongRef = useRef(Date.now());
 
   useEffect(() => {
     onlineRoomRef.current = onlineRoom;
@@ -194,6 +235,14 @@ function DesktopHostApp() {
   useEffect(() => {
     sceneRef.current?.setSelectedSpace(selectedSpaceId);
   }, [selectedSpaceId]);
+
+  useEffect(() => {
+    sceneRef.current?.setRightPanelOpen(Boolean(gameState && showLog));
+    showLogRef.current = showLog;
+    if (showLog) {
+      setUnreadChatCount(0);
+    }
+  }, [gameState, showLog]);
 
   // Tell the camera how much of the window the bars cover. The dock grows and shrinks with the
   // available actions, so allow for its tallest size rather than moving the view every turn.
@@ -345,11 +394,14 @@ function DesktopHostApp() {
     if (!isHighlight) return;
     setEventBanner(latest);
     soundEngine.announce(latest.text);
-    const timer = setTimeout(() => {
-      setEventBanner((curr) => (curr?.id === latest.id ? null : curr));
-    }, 3200);
-    return () => clearTimeout(timer);
   }, [gameState?.log]);
+
+  // Timed on its own, so the next log line cannot cancel it and leave the banner up
+  useEffect(() => {
+    if (!eventBanner) return undefined;
+    const timer = setTimeout(() => setEventBanner(null), 3200);
+    return () => clearTimeout(timer);
+  }, [eventBanner]);
 
   // Audio & Theme toggles
   const toggleMute = () => {
@@ -397,111 +449,433 @@ function DesktopHostApp() {
     applyState(nextState, extra);
   };
 
-  const appendChat = (text) => {
+  /** Put one message on the table: sound, speech bubble, chat list and activity log. */
+  const showChat = (entry) => {
+    const speaker = gameStateRef.current?.players.find((p) => p.id === entry.playerId);
+    const color = entry.playerColor || speaker?.color || '#1d6b4a';
+    const to = entry.targetName ? `@${entry.targetName}` : '';
+    soundEngine.taunt();
+    sceneRef.current?.spawnSpeechBubble(entry.playerId, `${to} ${entry.text}`.trim(), entry.playerName, color);
+    setChatMessages((prev) =>
+      prev.some((m) => m.id === entry.id)
+        ? prev
+        : [...prev, { ...entry, playerColor: color, playerEmoji: entry.playerEmoji || speaker?.emoji }].slice(-50)
+    );
     const st = gameStateRef.current;
     if (!st) return;
-    applyState({
-      ...st,
-      log: [{ id: `${Date.now()}-${Math.random()}`, text, type: 'special' }, ...st.log].slice(0, 60)
-    });
+    const line = `💬 ${entry.playerName}${to ? ` → ${to}` : ''}: "${entry.text}"`;
+    applyState({ ...st, log: [{ id: entry.id, text: line, type: 'chat' }, ...st.log].slice(0, 80) });
   };
 
   /** Who a message typed on this screen is from. Not simply whoever's turn it is. */
   const chatSender = () => {
+    const tableHost = { id: '__HOST_DISPLAY__', name: 'Table Host', color: '#1d6b4a', emoji: '🎩' };
     const { players, currentPlayerIndex } = gameState;
-    if (onlineRoom) {
-      // The shared screen in a phone game belongs to no single player
-      return players.find((p) => p.id === onlineRoom.myPlayerId) || { id: onlineRoom.myPlayerId, name: 'Big Screen' };
-    }
+    // The shared screen in a phone game belongs to no single player
+    if (onlineRoom) return players.find((p) => p.id === onlineRoom.myPlayerId) || tableHost;
     // One shared computer: the human whose turn it is, or the last one before an AI's turn
     for (let back = 0; back < players.length; back++) {
       const p = players[(currentPlayerIndex - back + players.length) % players.length];
       if (!p.isAI && !p.bankrupt) return p;
     }
-    return players.find((p) => !p.isAI) || { id: null, name: 'Big Screen' };
+    return players.find((p) => !p.isAI) || tableHost;
   };
 
-  // Send Live 3D Speech Bubble Taunt / Chat
-  const sendTaunt = (text) => {
-    if (!gameState || !text.trim()) return;
-    const clean = text.trim().slice(0, 36);
+  // Send a chat message, @mention or quick reaction, with a speech bubble over the table
+  const sendTaunt = (rawText, explicitKind = 'chat') => {
+    if (!gameState || !String(rawText || '').trim()) return;
+    const clean = String(rawText).trim().slice(0, 140);
     const sender = chatSender();
+    const targetPlayer = chatTargetId ? gameState.players.find((p) => p.id === chatTargetId) : null;
+    const entry = {
+      id: `m_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      playerId: sender.id,
+      playerName: sender.name,
+      playerColor: sender.color || '#1d6b4a',
+      playerEmoji: sender.emoji || '💬',
+      targetId: targetPlayer?.id || null,
+      targetName: targetPlayer?.name || null,
+      kind: explicitKind,
+      text: clean,
+      ts: Date.now()
+    };
 
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN && onlineRoom) {
       wsRef.current.send(
         JSON.stringify({
-          type: 'chat_taunt',
+          type: 'chat_message',
           roomCode: onlineRoom.code,
-          playerId: sender.id,
-          playerName: sender.name,
-          text: clean
+          ...entry
         })
       );
       // The room sends it back to everyone, this screen included, and it is shown then
     } else {
-      soundEngine.taunt();
-      sceneRef.current?.spawnSpeechBubble(sender.id, clean);
-      appendChat(`💬 ${sender.name}: "${clean}"`);
+      showChat(entry);
+
+      // Fun AI tabletop banter when a human directly @mentions an AI opponent in Local mode!
+      if (targetPlayer?.isAI && !targetPlayer.bankrupt) {
+        setTimeout(() => {
+          if (!gameStateRef.current) return;
+          const lower = clean.toLowerCase();
+          const replyText = lower.includes('trade') || lower.includes('deal')
+            ? 'Make me a fair offer in the Trade menu and I might consider it.'
+            : lower.includes('pay') || lower.includes('rent')
+            ? 'My cash reserves are ready. Watch out for my monopolies!'
+            : 'Keep rolling — the board belongs to the patient tycoon.';
+          const aiReply = {
+            id: `m_ai_${Date.now().toString(36)}`,
+            playerId: targetPlayer.id,
+            playerName: targetPlayer.name,
+            playerColor: targetPlayer.color || '#1d5fa7',
+            playerEmoji: targetPlayer.emoji || '🤖',
+            targetId: sender.id,
+            targetName: sender.name,
+            kind: 'chat',
+            text: replyText,
+            ts: Date.now()
+          };
+          showChat(aiReply);
+        }, 900);
+      }
     }
+
     setChatText('');
     setShowTaunts(false);
   };
 
-  // Online WS handlers
-  const connectWS = (serverUrl, onOpen) => {
+  // Online WS handlers (with silent auto-reconnect, 12s ping keepalive & wake-up recovery)
+  const scheduleHostOrGuestReconnect = useCallback((immediate = false) => {
+    if (manualRoomLeaveRef.current || !activeSessionMetaRef.current) return;
+    if (wsReconnectTimerRef.current) {
+      clearTimeout(wsReconnectTimerRef.current);
+      wsReconnectTimerRef.current = null;
+    }
+    const delay = immediate
+      ? 80
+      : Math.min(5000, 600 * Math.pow(1.6, Math.min(wsReconnectAttemptRef.current, 6)));
+    wsReconnectAttemptRef.current += 1;
+    wsReconnectTimerRef.current = setTimeout(() => {
+      const meta = activeSessionMetaRef.current;
+      if (!manualRoomLeaveRef.current && meta) {
+        reconnectUsingSessionMeta(meta);
+      }
+    }, delay);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const connectWS = (serverUrl, onOpen, baseUrlForSession = null) => {
     try {
-      if (wsRef.current) wsRef.current.close();
-      setOnlineStatus('Connecting to multiplayer server...');
+      manualRoomLeaveRef.current = false;
+      if (wsReconnectTimerRef.current) {
+        clearTimeout(wsReconnectTimerRef.current);
+        wsReconnectTimerRef.current = null;
+      }
+      if (wsRef.current) {
+        const prev = wsRef.current;
+        wsRef.current = null;
+        prev.onclose = null;
+        prev.onerror = null;
+        try {
+          prev.close();
+        } catch {
+          // Ignore
+        }
+      }
+      if (!onlineRoomRef.current) {
+        setOnlineStatus('Connecting to multiplayer server...');
+      }
       const ws = new WebSocket(serverUrl);
       wsRef.current = ws;
 
       ws.onopen = () => {
-        setOnlineStatus('Connected!');
+        if (wsRef.current !== ws) return;
+        wsReconnectAttemptRef.current = 0;
+        lastWsPongRef.current = Date.now();
+        setWsConnected(true);
+        setOnlineStatus('');
         onOpen(ws);
       };
       ws.onerror = () => {
-        setOnlineStatus('Could not connect. Make sure you ran "npm run server" on the host PC.');
+        if (wsRef.current !== ws) return;
+        if (!onlineRoomRef.current) {
+          setOnlineStatus('Could not connect. Check server or network.');
+        }
+      };
+      ws.onclose = () => {
+        if (wsRef.current !== ws) return;
+        setWsConnected(false);
+        if (!manualRoomLeaveRef.current && activeSessionMetaRef.current) {
+          scheduleHostOrGuestReconnect(false);
+        }
       };
       ws.onmessage = (evt) => {
+        if (wsRef.current !== ws) return;
+        lastWsPongRef.current = Date.now();
         const msg = JSON.parse(evt.data);
+        if (msg.type === 'pong') return;
+
         if (msg.type === 'party_room_created') {
-          setOnlineRoom({
+          const roomObj = {
             code: msg.roomCode,
             isHost: true,
             isPartyMode: true,
             lanIp: msg.lanIp,
             myPlayerId: '__HOST_DISPLAY__'
-          });
+          };
+          onlineRoomRef.current = roomObj;
+          setOnlineRoom(roomObj);
           setOnlinePlayers(msg.players || []);
           setOnlineStatus('');
+          const session = {
+            roomCode: msg.roomCode,
+            role: 'party_host',
+            serverUrl: baseUrlForSession || getDefaultWsUrl(),
+            playerId: '__HOST_DISPLAY__'
+          };
+          activeSessionMetaRef.current = session;
+          saveRoomSession(session);
+          setSavedRoomSession(session);
+          setTabActiveMode('online');
         } else if (msg.type === 'room_created') {
-          setOnlineRoom({ code: msg.roomCode, isHost: true, isPartyMode: false, lanIp: msg.lanIp, myPlayerId: msg.playerId });
+          const roomObj = {
+            code: msg.roomCode,
+            isHost: true,
+            isPartyMode: false,
+            lanIp: msg.lanIp,
+            myPlayerId: msg.playerId
+          };
+          onlineRoomRef.current = roomObj;
+          setOnlineRoom(roomObj);
           setOnlinePlayers(msg.players);
           setOnlineStatus('');
+          const hostPlayer = (msg.players || []).find((p) => p.id === msg.playerId);
+          const session = {
+            roomCode: msg.roomCode,
+            role: 'online_host',
+            serverUrl: baseUrlForSession || getDefaultWsUrl(),
+            playerId: msg.playerId,
+            name: hostPlayer?.name || 'Host',
+            tokenId: hostPlayer?.tokenId || 'crown'
+          };
+          activeSessionMetaRef.current = session;
+          saveRoomSession(session);
+          setSavedRoomSession(session);
+          setTabActiveMode('online');
+        } else if (msg.type === 'room_rejoined') {
+          const roomObj = {
+            code: msg.roomCode,
+            isHost: true,
+            isPartyMode: Boolean(msg.isPartyMode),
+            lanIp: msg.lanIp,
+            myPlayerId: msg.playerId || '__HOST_DISPLAY__'
+          };
+          onlineRoomRef.current = roomObj;
+          setOnlineRoom(roomObj);
+          setOnlinePlayers(msg.players || []);
+          if (Array.isArray(msg.chatHistory)) setChatMessages(msg.chatHistory);
+          setOnlineStatus('');
+          setTabActiveMode('online');
+
+          // If host still has live gameState in memory (Wi-Fi blip), re-push authoritative state;
+          // otherwise (accidental F5 refresh / reopened tab), restore from server's lastState!
+          if (gameStateRef.current) {
+            ws.send(
+              JSON.stringify({
+                type: 'sync_state',
+                roomCode: msg.roomCode,
+                state: gameStateRef.current
+              })
+            );
+          } else if (msg.state) {
+            startGame(msg.state);
+          }
         } else if (msg.type === 'room_joined') {
-          setOnlineRoom({ code: msg.roomCode, isHost: false, isPartyMode: false, myPlayerId: msg.playerId });
-          setOnlinePlayers(msg.players);
+          const isHost = Boolean(msg.isHost);
+          const roomObj = {
+            code: msg.roomCode,
+            isHost,
+            isPartyMode: Boolean(msg.isPartyMode),
+            myPlayerId: msg.playerId
+          };
+          onlineRoomRef.current = roomObj;
+          setOnlineRoom(roomObj);
+          setOnlinePlayers(msg.players || []);
+          if (Array.isArray(msg.chatHistory)) setChatMessages(msg.chatHistory);
           setOnlineStatus('');
+          const me = (msg.players || []).find((p) => p.id === msg.playerId);
+          const session = {
+            roomCode: msg.roomCode,
+            role: isHost ? 'online_host' : 'online_guest',
+            serverUrl: baseUrlForSession || activeSessionMetaRef.current?.serverUrl || getDefaultWsUrl(),
+            playerId: msg.playerId,
+            name: me?.name || activeSessionMetaRef.current?.name || 'Player',
+            tokenId: me?.tokenId || activeSessionMetaRef.current?.tokenId || 'crown'
+          };
+          activeSessionMetaRef.current = session;
+          saveRoomSession(session);
+          setSavedRoomSession(session);
+          setTabActiveMode('online');
+
+          if (msg.state) {
+            // After a short drop the board is still set up, so just catch it up
+            if (gameStateRef.current) applyState(msg.state);
+            else startGame(msg.state);
+          }
         } else if (msg.type === 'room_update') {
           setOnlinePlayers(msg.players);
         } else if (msg.type === 'player_action') {
           handlePhoneAction(msg.playerId, msg.action, msg.payload || {});
+        } else if (msg.type === 'room_closed') {
+          manualRoomLeaveRef.current = true;
+          activeSessionMetaRef.current = null;
+          clearRoomSession();
+          clearTabActiveMode();
+          setSavedRoomSession(null);
+          setOnlineRoom(null);
+          setOnlinePlayers([]);
+          resetBoard();
+          setGameState(null);
+          setPreGameScreen('start');
+          setOnlineStatus(msg.message || 'Room closed.');
         } else if (msg.type === 'error') {
+          if (msg.code === 'ROOM_NOT_FOUND') {
+            manualRoomLeaveRef.current = true;
+            activeSessionMetaRef.current = null;
+            clearRoomSession();
+            clearTabActiveMode();
+            setSavedRoomSession(null);
+            setOnlineRoom(null);
+            setOnlinePlayers([]);
+          }
           setOnlineStatus(msg.message);
         } else if (msg.type === 'game_started') {
           startGame(msg.state);
         } else if (msg.type === 'sync_state') {
           applyState(msg.state, msg.extra);
-        } else if (msg.type === 'chat_taunt') {
-          soundEngine.taunt();
-          sceneRef.current?.spawnSpeechBubble(msg.playerId, msg.text);
-          appendChat(`💬 ${msg.playerName}: "${msg.text}"`);
+        } else if (msg.type === 'chat_message' || msg.type === 'chat_taunt') {
+          const entry = msg.message || {
+            id: `m_${Date.now()}_${Math.random()}`,
+            playerId: msg.playerId,
+            playerName: msg.playerName || 'Player',
+            text: msg.text,
+            ts: Date.now()
+          };
+          showChat(entry);
+
+          const myId = onlineRoomRef.current?.myPlayerId;
+          if (!showLogRef.current && entry.playerId !== myId) {
+            setUnreadChatCount((c) => c + 1);
+          }
+          if (entry.targetId && entry.targetId === myId && entry.playerId !== myId) {
+            setEventBanner({
+              id: entry.id,
+              text: `💬 ${entry.playerName} → @You: "${entry.text}"`,
+              type: 'special'
+            });
+          }
         }
       };
     } catch {
       setOnlineStatus('Invalid WebSocket URL.');
     }
   };
+
+  const reconnectUsingSessionMeta = (session) => {
+    if (!session?.roomCode) return;
+    activeSessionMetaRef.current = session;
+    const base = session.serverUrl || getDefaultWsUrl();
+    const targetUrl = buildRoomWsUrl(base, session.roomCode);
+    connectWS(
+      targetUrl,
+      (ws) => {
+        if (session.role === 'party_host' || session.role === 'online_host') {
+          ws.send(
+            JSON.stringify({
+              type: 'rejoin_host',
+              roomCode: session.roomCode,
+              clientId: clientIdRef.current
+            })
+          );
+        } else {
+          ws.send(
+            JSON.stringify({
+              type: 'join_room',
+              roomCode: session.roomCode,
+              name: session.name,
+              tokenId: session.tokenId,
+              playerId: session.playerId,
+              clientId: clientIdRef.current
+            })
+          );
+        }
+      },
+      base
+    );
+  };
+
+  // Auto-resume active tab on accidental F5 / mobile browser reload + heartbeat & visibility wake-up
+  useEffect(() => {
+    const activeTabMode = getTabActiveMode();
+    if (activeTabMode === 'online') {
+      const sess = loadRoomSession();
+      if (sess) {
+        reconnectUsingSessionMeta(sess);
+      }
+    } else if (activeTabMode === 'local' && savedMatch && savedMatch.phase !== 'gameover') {
+      startGame(savedMatch);
+    }
+
+    const onWake = () => {
+      if (manualRoomLeaveRef.current || !activeSessionMetaRef.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      wsReconnectAttemptRef.current = 0;
+      const ws = wsRef.current;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        scheduleHostOrGuestReconnect(true);
+      } else if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: 'ping' }));
+        } catch {
+          scheduleHostOrGuestReconnect(true);
+        }
+      }
+    };
+
+    const heartbeat = setInterval(() => {
+      if (manualRoomLeaveRef.current || !activeSessionMetaRef.current) return;
+      const ws = wsRef.current;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+          scheduleHostOrGuestReconnect(true);
+        }
+        return;
+      }
+      if (ws.readyState === WebSocket.OPEN) {
+        if (Date.now() - lastWsPongRef.current > 28000) {
+          scheduleHostOrGuestReconnect(true);
+          return;
+        }
+        try {
+          ws.send(JSON.stringify({ type: 'ping' }));
+        } catch {
+          scheduleHostOrGuestReconnect(true);
+        }
+      }
+    }, 12000);
+
+    document.addEventListener('visibilitychange', onWake);
+    window.addEventListener('pageshow', onWake);
+    window.addEventListener('online', onWake);
+
+    return () => {
+      clearInterval(heartbeat);
+      document.removeEventListener('visibilitychange', onWake);
+      window.removeEventListener('pageshow', onWake);
+      window.removeEventListener('online', onWake);
+      if (wsReconnectTimerRef.current) clearTimeout(wsReconnectTimerRef.current);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   /**
    * Roll for whoever's turn it is. `gesture` is how the dice were thrown (power, direction, hand
@@ -602,9 +976,13 @@ function DesktopHostApp() {
 
   const handleHostPartyQR = ({ serverUrl }) => {
     const roomCode = generateRoomCode();
-    connectWS(buildRoomWsUrl(serverUrl, roomCode), (ws) => {
-      ws.send(JSON.stringify({ type: 'create_party_host', roomCode }));
-    });
+    connectWS(
+      buildRoomWsUrl(serverUrl, roomCode),
+      (ws) => {
+        ws.send(JSON.stringify({ type: 'create_party_host', roomCode, clientId: clientIdRef.current }));
+      },
+      serverUrl
+    );
   };
 
   const handleStartPartyGame = (options, addBot) => {
@@ -632,16 +1010,24 @@ function DesktopHostApp() {
 
   const handleHostOnline = ({ serverUrl, name, tokenId }) => {
     const roomCode = generateRoomCode();
-    connectWS(buildRoomWsUrl(serverUrl, roomCode), (ws) => {
-      ws.send(JSON.stringify({ type: 'create_room', roomCode, name, tokenId }));
-    });
+    connectWS(
+      buildRoomWsUrl(serverUrl, roomCode),
+      (ws) => {
+        ws.send(JSON.stringify({ type: 'create_room', roomCode, name, tokenId, clientId: clientIdRef.current }));
+      },
+      serverUrl
+    );
   };
 
   const handleJoinOnline = ({ serverUrl, roomCode, name, tokenId }) => {
     const cleanCode = roomCode.trim().toUpperCase();
-    connectWS(buildRoomWsUrl(serverUrl, cleanCode), (ws) => {
-      ws.send(JSON.stringify({ type: 'join_room', roomCode: cleanCode, name, tokenId }));
-    });
+    connectWS(
+      buildRoomWsUrl(serverUrl, cleanCode),
+      (ws) => {
+        ws.send(JSON.stringify({ type: 'join_room', roomCode: cleanCode, name, tokenId, clientId: clientIdRef.current }));
+      },
+      serverUrl
+    );
   };
 
   const handleStartOnlineGame = (options) => {
@@ -656,7 +1042,10 @@ function DesktopHostApp() {
   };
 
   const handleStartLocal = (playerConfigs, options) => {
+    manualRoomLeaveRef.current = true;
+    activeSessionMetaRef.current = null;
     setOnlineRoom(null);
+    setTabActiveMode('local');
     onlineRoomRef.current = null;
     startGame(createInitialGameState(playerConfigs, options));
     setSelectedSpaceId(null);
@@ -665,7 +1054,10 @@ function DesktopHostApp() {
 
   const handleResumeSaved = () => {
     if (!savedMatch) return;
+    manualRoomLeaveRef.current = true;
+    activeSessionMetaRef.current = null;
     setOnlineRoom(null);
+    setTabActiveMode('local');
     onlineRoomRef.current = null;
     setSelectedSpaceId(null);
     startGame(savedMatch);
@@ -678,14 +1070,35 @@ function DesktopHostApp() {
   };
 
   const handleLeaveRoom = useCallback(() => {
+    manualRoomLeaveRef.current = true;
+    activeSessionMetaRef.current = null;
+    if (wsReconnectTimerRef.current) {
+      clearTimeout(wsReconnectTimerRef.current);
+      wsReconnectTimerRef.current = null;
+    }
+    const room = onlineRoomRef.current;
     if (wsRef.current) {
       try {
+        if (wsRef.current.readyState === 1 && room) {
+          wsRef.current.send(
+            JSON.stringify({
+              type: room.isHost ? 'close_room' : 'leave_room',
+              roomCode: room.code,
+              playerId: room.myPlayerId
+            })
+          );
+        }
+        wsRef.current.onclose = null;
         wsRef.current.close();
       } catch {
         // Ignore close errors
       }
       wsRef.current = null;
     }
+    clearRoomSession();
+    clearTabActiveMode();
+    setSavedRoomSession(null);
+    setWsConnected(false);
     setOnlineRoom(null);
     setOnlinePlayers([]);
     setOnlineStatus('');
@@ -695,19 +1108,44 @@ function DesktopHostApp() {
   const handleExitGame = useCallback(
     (clearSave = false) => {
       const current = gameStateRef.current;
+      const room = onlineRoomRef.current;
       const shouldClear = clearSave || current?.phase === 'gameover';
+      manualRoomLeaveRef.current = true;
+      activeSessionMetaRef.current = null;
+      if (wsReconnectTimerRef.current) {
+        clearTimeout(wsReconnectTimerRef.current);
+        wsReconnectTimerRef.current = null;
+      }
       if (wsRef.current) {
         try {
+          if (wsRef.current.readyState === 1 && room && shouldClear) {
+            // Only send close_room/leave_room when permanently ending/leaving;
+            // stepping away (clearSave=false) keeps the seat & room alive for instant rejoin!
+            wsRef.current.send(
+              JSON.stringify({
+                type: room.isHost ? 'close_room' : 'leave_room',
+                roomCode: room.code,
+                playerId: room.myPlayerId
+              })
+            );
+          }
+          wsRef.current.onclose = null;
           wsRef.current.close();
         } catch {
           // Ignore close errors
         }
         wsRef.current = null;
       }
-      if (shouldClear) {
+      if (room && shouldClear) {
+        clearRoomSession();
+        setSavedRoomSession(null);
+      }
+      clearTabActiveMode();
+      if (shouldClear && !room) {
         localStorage.removeItem(AUTOSAVE_KEY);
         setSavedMatch(null);
       }
+      setWsConnected(false);
       setOnlineRoom(null);
       setOnlinePlayers([]);
       setOnlineStatus('');
@@ -719,9 +1157,13 @@ function DesktopHostApp() {
       setShowTaunts(false);
       setShowQRModal(false);
       setShowExitConfirm(false);
+      setChatMessages([]);
+      setUnreadChatCount(0);
+      setChatTargetId('');
       setEventBanner(null);
       resetBoard();
       setGameState(null);
+      setPreGameScreen('start');
     },
     []
   );
@@ -792,7 +1234,7 @@ function DesktopHostApp() {
   };
 
   const handleAuctionBid = (playerId, amount) => {
-    soundEngine.cash();
+    soundEngine.gavel();
     commitState(placeAuctionBid(gameStateRef.current, playerId, amount));
   };
 
@@ -902,8 +1344,8 @@ function DesktopHostApp() {
       setSelectedSpaceId(null);
       return;
     }
-    if (e.code !== 'Space' || showProperties || showTrade || showStats || showTaunts || showExitConfirm) return;
-    if (document.activeElement?.tagName === 'INPUT') return;
+    if (e.code !== 'Space' || showQRModal || showProperties || showTrade || showStats || showTaunts || showExitConfirm) return;
+    if (['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
     if (!isMyTurn || !gameState || gameState.pendingTrade) return;
     e.preventDefault();
     if (e.repeat || !canAct) return;
@@ -1057,9 +1499,26 @@ function DesktopHostApp() {
         </div>
       )}
 
-      {/* Lobby Overlay */}
-      {!gameState && (
+      {/* Proper Start Screen -> Lobby Overlay */}
+      {!gameState && preGameScreen === 'start' && !onlineRoom && (
+        <StartScreen
+          savedMatch={savedMatch}
+          onResumeSaved={handleResumeSaved}
+          savedRoomSession={savedRoomSession}
+          onRejoinRoom={(sess) => reconnectUsingSessionMeta(sess)}
+          onOpenPhoneScanner={onOpenPhoneController}
+          onSelectMode={(mode, edition = 'classic') => {
+            setLobbyInit({ mode, edition });
+            setPreGameScreen('lobby');
+          }}
+        />
+      )}
+
+      {!gameState && (preGameScreen === 'lobby' || onlineRoom) && (
         <LobbyModal
+          initialMode={lobbyInit.mode}
+          initialEdition={lobbyInit.edition}
+          onBack={() => setPreGameScreen('start')}
           savedMatch={savedMatch}
           onResumeSaved={handleResumeSaved}
           onDiscardSaved={handleDiscardSaved}
@@ -1079,87 +1538,124 @@ function DesktopHostApp() {
       {/* Main In-Game HUD */}
       {gameState && (
         <div className="hud-layer">
-          {/* Top Navigation Bar */}
-          <div ref={topBarRef} className="glass-panel top-bar hud-interactive">
-            <div className="brand">
-              <span className="brand-badge font-display">MONOPOLU 3D</span>
-              <span className="pill">
-                {BOARD_EDITIONS[gameState.edition]?.flag || '🎩'} Turn #{gameState.turnNumber}
+          {/* Detached Tactile Top Menu Clusters (no full-width SaaS bar) */}
+          <div ref={topBarRef} className="hud-top-row">
+            {/* Top-Left Match Plaque */}
+            <div className="hud-plaque hud-interactive">
+              <span className="hud-logo">MONOPOLU</span>
+              <span className="hud-divider" />
+              <span className="hud-stat">
+                Turn <strong>{gameState.turnNumber}</strong>
                 {gameState.maxTurns > 0 ? `/${gameState.maxTurns}` : ''}
               </span>
+              <span className="hud-edition-tag">
+                {BOARD_EDITIONS[gameState.edition]?.label?.replace(' Edition', '') || 'Classic'}
+              </span>
               {gameState.freeParkingJackpot && (
-                <span className="pill gold">
-                  <Sparkles size={13} /> ${gameState.freeParkingPool}
-                </span>
+                <>
+                  <span className="hud-divider" />
+                  <span className="hud-jackpot" title="Free Parking Jackpot">
+                    Pool <strong>${gameState.freeParkingPool}</strong>
+                  </span>
+                </>
               )}
               {onlineRoom && (
-                <button
-                  className="btn btn-sm btn-gold"
-                  onClick={() => setShowQRModal(true)}
-                  title="Show Phone QR Code"
-                >
-                  <QrCode size={14} /> {onlineRoom.code}
-                </button>
+                <>
+                  <span className="hud-divider" />
+                  <button
+                    className="hud-room-btn"
+                    onClick={() => setShowQRModal(true)}
+                    title="Show Phone QR Code & Room Info"
+                  >
+                    <QrCode size={13} /> {onlineRoom.code}
+                  </button>
+                  {!wsConnected && (
+                    <button
+                      className="hud-room-btn"
+                      style={{ borderColor: '#d97706', background: 'var(--amber-soft)', color: 'var(--amber)' }}
+                      onClick={() => scheduleHostOrGuestReconnect(true)}
+                      title="Reconnecting silently — click to retry immediately"
+                    >
+                      Syncing...
+                    </button>
+                  )}
+                </>
               )}
             </div>
 
-            <div className="top-controls">
-              <div className="pill" style={{ gap: 4, padding: 3 }}>
-                <Camera size={13} style={{ marginLeft: 6, color: 'var(--gold)' }} />
-                {['overview', 'follow', 'top'].map((m) => (
+            {/* Top-Right Unified Controls Capsule */}
+            <div className="hud-toolbar hud-interactive">
+              <div className="hud-seg" role="group" aria-label="Camera View">
+                {[
+                  { id: 'overview', label: 'Table' },
+                  { id: 'follow', label: 'Follow' },
+                  { id: 'top', label: 'Top' }
+                ].map((m) => (
                   <button
-                    key={m}
-                    className={`btn btn-sm ${cameraMode === m ? 'btn-gold' : ''}`}
-                    style={{ padding: '4px 8px', fontSize: 11, textTransform: 'capitalize' }}
-                    onClick={() => cycleCamera(m)}
+                    key={m.id}
+                    className={`hud-seg-btn ${cameraMode === m.id ? 'active' : ''}`}
+                    onClick={() => cycleCamera(m.id)}
                   >
-                    {m}
+                    {m.label}
                   </button>
                 ))}
               </div>
 
+              <span className="hud-divider" />
+
               <button
-                className="btn btn-sm"
+                className="hud-tool-btn"
                 onClick={switchTheme}
-                title="Switch 3D Board Theme (Casino / Neon Night / Daylight)"
+                title={`Lighting: ${currentThemeObj.label} (click to switch)`}
               >
-                <Palette size={14} color="var(--amber)" /> {currentThemeObj.label}
+                <Palette size={15} />
+                <span className="hud-tool-label">{currentThemeObj.label}</span>
               </button>
 
               <button
-                className="btn btn-sm"
+                className="hud-tool-btn"
                 onClick={() => setShowStats(true)}
-                title="Live Wealth Graph & MVP Trophies"
+                title="Wealth Graph & Standings"
               >
-                <TrendingUp size={14} color="var(--green)" /> Stats
+                <TrendingUp size={15} />
+                <span className="hud-tool-label">Ledger</span>
               </button>
 
+              <span className="hud-divider" />
+
               <button
-                className={`btn btn-sm ${musicOn ? 'btn-gold' : ''}`}
+                className={`hud-icon-btn ${musicOn ? 'active' : ''}`}
                 onClick={toggleMusic}
-                title="Toggle Casino Lounge Music"
+                title="Lounge Music"
               >
-                <Music size={14} />
+                <Music size={15} />
               </button>
 
               <button
-                className={`btn btn-sm ${voiceOn ? 'btn-blue' : ''}`}
+                className={`hud-icon-btn ${voiceOn ? 'active' : ''}`}
                 onClick={toggleVoice}
-                title="Toggle Game-Show Voice Announcer"
+                title="Voice Announcer"
               >
-                <Mic size={14} />
+                <Mic size={15} />
               </button>
 
-              <button className="btn btn-sm" onClick={toggleMute} title="Mute All Audio">
+              <button
+                className={`hud-icon-btn ${muted ? 'muted' : ''}`}
+                onClick={toggleMute}
+                title={muted ? 'Unmute Audio' : 'Mute Audio'}
+              >
                 {muted ? <VolumeX size={15} /> : <Volume2 size={15} />}
               </button>
 
+              <span className="hud-divider" />
+
               <button
-                className="btn btn-sm btn-red"
+                className="hud-exit-btn"
                 onClick={() => setShowExitConfirm(true)}
-                title="Exit current game"
+                title="Leave Table"
               >
-                <LogOut size={14} /> Exit
+                <LogOut size={14} />
+                <span>Leave</span>
               </button>
             </div>
           </div>
@@ -1188,6 +1684,22 @@ function DesktopHostApp() {
                         <span>
                           {p.emoji} {p.name}
                         </span>
+                        {onlineRoom && !p.isAI && onlinePlayers.some((op) => op.id === p.id && op.connected === false) && (
+                          <span
+                            style={{
+                              fontSize: 9,
+                              color: 'var(--amber)',
+                              background: 'var(--amber-soft)',
+                              border: '1px solid #e6cfa5',
+                              borderRadius: 999,
+                              padding: '1px 5px',
+                              fontWeight: 700
+                            }}
+                            title="Phone / browser sleeping — will rejoin automatically"
+                          >
+                            away
+                          </span>
+                        )}
                         {p.isAI && (
                           <span
                             style={{
@@ -1279,18 +1791,183 @@ function DesktopHostApp() {
                 </div>
               )}
 
-              <div className="glass-panel log-panel hud-interactive">
-                <div style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: 1.2, color: 'var(--gold)', fontWeight: 700 }}>
-                  Live Activity &amp; Chat (Click any 3D tile)
-                </div>
-                <div className="log-list">
-                  {gameState.log.map((entry) => (
-                    <div key={entry.id} className={`log-item ${entry.type}`}>
-                      {entry.text}
+              {showLog ? (
+                <div className="glass-panel log-panel hud-interactive">
+                  {/* Panel Header + Filter Tabs */}
+                  <div className="chat-hub-header">
+                    <div className="hud-seg" style={{ flex: 1 }}>
+                      {[
+                        { id: 'all', label: 'All' },
+                        { id: 'chat', label: `Chat${chatMessages.length ? ` (${chatMessages.length})` : ''}` },
+                        { id: 'deals', label: 'Deals' }
+                      ].map((f) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          className={`hud-seg-btn ${logFilter === f.id ? 'active' : ''}`}
+                          style={{ flex: 1 }}
+                          onClick={() => setLogFilter(f.id)}
+                        >
+                          {f.label}
+                        </button>
+                      ))}
                     </div>
-                  ))}
+                    <button
+                      className="btn btn-sm btn-ghost"
+                      style={{ padding: '3px 7px', fontSize: 11 }}
+                      onClick={() => setShowLog(false)}
+                      title="Collapse panel"
+                    >
+                      Hide
+                    </button>
+                  </div>
+
+                  {/* Filtered Feed */}
+                  <div className="log-list">
+                    {logFilter === 'chat' ? (
+                      chatMessages.length === 0 ? (
+                        <div className="chat-empty">
+                          No messages yet. Say hello, react to a roll, or @mention a player to negotiate!
+                        </div>
+                      ) : (
+                        [...chatMessages].reverse().map((m) => {
+                          const myId = onlineRoom ? onlineRoom.myPlayerId : currentPlayer?.id;
+                          const isMentioningMe = m.targetId && m.targetId === myId;
+                          return (
+                            <div
+                              key={m.id}
+                              className={`chat-msg-card ${isMentioningMe ? 'mention-me' : ''}`}
+                            >
+                              <div className="chat-msg-meta">
+                                <span className="chat-msg-author">
+                                  <span
+                                    className="color-dot"
+                                    style={{ background: m.playerColor || 'var(--green)', width: 8, height: 8 }}
+                                  />
+                                  <strong>{m.playerName}</strong>
+                                  {m.targetName && (
+                                    <span className="chat-mention-pill">@{m.targetName}</span>
+                                  )}
+                                </span>
+                                <span className="chat-msg-time">{formatTimeShort(m.ts)}</span>
+                              </div>
+                              <div className="chat-msg-body">{m.text}</div>
+                            </div>
+                          );
+                        })
+                      )
+                    ) : (
+                      gameState.log
+                        .filter((entry) => {
+                          if (logFilter === 'deals') {
+                            return (
+                              entry.type === 'good' ||
+                              entry.type === 'warn' ||
+                              entry.type === 'danger' ||
+                              entry.type === 'win' ||
+                              entry.type === 'special'
+                            );
+                          }
+                          return true;
+                        })
+                        .map((entry) => (
+                          <div key={entry.id} className={`log-item ${entry.type}`}>
+                            {entry.text}
+                          </div>
+                        ))
+                    )}
+                  </div>
+
+                  {/* Inline Advanced Composer */}
+                  <div className="chat-composer">
+                    {/* @Mention Target Selector */}
+                    <div className="chat-target-strip">
+                      <button
+                        type="button"
+                        className={`chat-target-chip ${!chatTargetId ? 'active' : ''}`}
+                        onClick={() => setChatTargetId('')}
+                      >
+                        Everyone
+                      </button>
+                      {gameState.players
+                        .filter(
+                          (p) =>
+                            !p.bankrupt &&
+                            p.id !== (onlineRoom ? onlineRoom.myPlayerId : currentPlayer?.id)
+                        )
+                        .map((p) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            className={`chat-target-chip ${chatTargetId === p.id ? 'active' : ''}`}
+                            onClick={() => setChatTargetId(chatTargetId === p.id ? '' : p.id)}
+                          >
+                            @{p.name}
+                          </button>
+                        ))}
+                    </div>
+
+                    {/* Quick Reaction Chips */}
+                    <div className="chat-quick-strip">
+                      {QUICK_TAUNTS.map((t) => (
+                        <button
+                          key={t}
+                          type="button"
+                          className="chat-quick-chip"
+                          onClick={() => sendTaunt(t, 'taunt')}
+                        >
+                          {t}
+                        </button>
+                      ))}
+                    </div>
+
+                    <form
+                      className="chat-input-row"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        sendTaunt(chatText, 'chat');
+                      }}
+                    >
+                      <input
+                        className="input"
+                        style={{ padding: '7px 10px', fontSize: 12 }}
+                        placeholder={
+                          chatTargetId
+                            ? `Message @${gameState.players.find((p) => p.id === chatTargetId)?.name || 'player'}...`
+                            : 'Send a message (up to 140 chars)...'
+                        }
+                        value={chatText}
+                        onChange={(e) => setChatText(e.target.value)}
+                        maxLength={140}
+                      />
+                      <button
+                        type="submit"
+                        className="btn btn-sm btn-gold"
+                        disabled={!chatText.trim()}
+                        title="Send message"
+                      >
+                        <Send size={13} />
+                      </button>
+                    </form>
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <button
+                  className="btn btn-sm hud-interactive"
+                  style={{ alignSelf: 'flex-end', background: 'rgba(248, 245, 238, 0.96)', position: 'relative' }}
+                  onClick={() => {
+                    setShowLog(true);
+                    if (unreadChatCount > 0) setLogFilter('chat');
+                    setUnreadChatCount(0);
+                  }}
+                  title="Show Activity & Chat"
+                >
+                  <MessageCircle size={14} /> Activity &amp; Chat
+                  {unreadChatCount > 0 && (
+                    <span className="unread-badge">{unreadChatCount}</span>
+                  )}
+                </button>
+              )}
             </div>
           </div>
 
@@ -1316,10 +1993,10 @@ function DesktopHostApp() {
                   <input
                     className="input"
                     style={{ padding: '6px 10px', fontSize: 12 }}
-                    placeholder="Say something in 3D..."
+                    placeholder="Send a message (up to 140 chars)..."
                     value={chatText}
                     onChange={(e) => setChatText(e.target.value)}
-                    maxLength={32}
+                    maxLength={140}
                   />
                   <button type="submit" className="btn btn-sm btn-gold">
                     <Send size={13} />
@@ -1328,52 +2005,55 @@ function DesktopHostApp() {
               </div>
             )}
 
-            <div ref={dockRef} className="glass-panel bottom-dock">
-              <div className="dice-readout">
+            <div ref={dockRef} className="action-tray">
+              <div className="tray-dice-box">
                 <span className="die-chip">{shaking || busy ? diceShown[0] : gameState.dice[0]}</span>
                 <span className="die-chip">{shaking || busy ? diceShown[1] : gameState.dice[1]}</span>
                 {gameState.speedDie && (
                   <span
                     className="die-chip"
                     title="Speed Die"
-                    style={{ background: 'linear-gradient(135deg,#fde68a,#d4af37)', fontSize: 13 }}
+                    style={{ background: '#fef3c7', borderColor: '#d97706', fontSize: 13 }}
                   >
                     {gameState.speedDieResult === 'bus'
                       ? '🚌'
                       : gameState.speedDieResult === 'monopoly'
                       ? '🎩'
                       : gameState.speedDieResult
-                      ? `⚡${gameState.speedDieResult}`
+                      ? `+${gameState.speedDieResult}`
                       : '⚡'}
                   </span>
                 )}
-                <span style={{ fontSize: 12, color: 'var(--muted)', marginLeft: 4 }}>
-                  {currentPlayer.emoji} <strong style={{ color: 'var(--ink)' }}>{currentPlayer.name}</strong>
-                </span>
+                <div className="tray-active-player">
+                  <span className="color-dot" style={{ background: currentPlayer.color }} />
+                  <strong>{currentPlayer.name}</strong>
+                </div>
               </div>
 
+              <span className="hud-divider" />
+
               {isMyTurn ? (
-                <>
+                <div className="tray-main-actions">
                   {gameState.phase === 'roll' && (
                     <>
                       {currentPlayer.inJail && (
                         <>
                           <button
-                            className="btn btn-red"
+                            className="tray-btn danger"
                             disabled={busy || currentPlayer.cash < 50}
                             onClick={handlePayBail}
                           >
-                            <ShieldAlert size={15} /> Pay $50 Bail
+                            <ShieldAlert size={15} /> Bail $50
                           </button>
                           {currentPlayer.jailCards > 0 && (
-                            <button className="btn btn-green" disabled={busy} onClick={handleUseJailCard}>
-                              Use Jail Free Card
+                            <button className="tray-btn primary" disabled={busy} onClick={handleUseJailCard}>
+                              Use Card
                             </button>
                           )}
                         </>
                       )}
                       <button
-                        className="btn btn-gold"
+                        className="tray-cta"
                         style={{ touchAction: 'none', userSelect: 'none' }}
                         disabled={busy}
                         title="Hold to shake, let go to throw. You can also grab the dice on the board."
@@ -1386,8 +2066,8 @@ function DesktopHostApp() {
                           if (e.detail === 0 && shakeStartRef.current === null) rollFor();
                         }}
                       >
-                        <Dices size={17} />{' '}
-                        {busy ? 'Rolling...' : shaking ? 'Let go to throw!' : 'Hold to Shake'}
+                        <Dices size={17} />
+                        <span>{busy ? 'Rolling...' : shaking ? 'Let go to throw!' : 'Hold to Shake'}</span>
                       </button>
                     </>
                   )}
@@ -1395,40 +2075,45 @@ function DesktopHostApp() {
                   {gameState.phase === 'decision' && pendingSpace && (
                     <>
                       <button
-                        className="btn btn-green"
+                        className="tray-cta"
                         disabled={busy || currentPlayer.cash < pendingSpace.price}
                         onClick={handleBuy}
                       >
-                        Buy {pendingSpace.name} (${pendingSpace.price})
+                        Buy {pendingSpace.name} · ${pendingSpace.price}
                       </button>
-                      <button className="btn btn-red" disabled={busy} onClick={handleStartAuction}>
-                        <Gavel size={15} /> Auction
+                      <button className="tray-btn danger" disabled={busy} onClick={handleStartAuction}>
+                        <Gavel size={14} /> Auction
                       </button>
                     </>
                   )}
 
-                  <button className="btn" disabled={busy} onClick={() => setShowProperties(true)}>
-                    <Home size={15} /> Portfolio
+                  {gameState.phase === 'decision' && !pendingSpace && (
+                    <button className="tray-cta" disabled={busy} onClick={handleEndTurn}>
+                      <CheckCircle2 size={16} />
+                      <span>{gameState.canRollAgain ? 'Roll Doubles Again' : 'End Turn'}</span>
+                    </button>
+                  )}
+
+                  <span className="hud-divider" />
+
+                  <button className="tray-sub-btn" disabled={busy} onClick={() => setShowProperties(true)}>
+                    <Home size={15} />
+                    <span>Deeds</span>
                   </button>
                   <button
-                    className="btn"
+                    className="tray-sub-btn"
                     disabled={busy}
                     onClick={() => {
                       setTradeDraft(null);
                       setShowTrade(true);
                     }}
                   >
-                    <Handshake size={15} /> Trade
+                    <Handshake size={15} />
+                    <span>Trade</span>
                   </button>
-
-                  {gameState.phase === 'decision' && !pendingSpace && (
-                    <button className="btn btn-gold" disabled={busy} onClick={handleEndTurn}>
-                      <CheckCircle2 size={16} /> {gameState.canRollAgain ? 'Roll Again (Doubles!)' : 'End Turn'}
-                    </button>
-                  )}
-                </>
+                </div>
               ) : (
-                <span style={{ fontSize: 13, color: 'var(--gold)', fontWeight: 600 }}>
+                <span className="tray-waiting-text">
                   {currentPlayer.isAI
                     ? `🧠 ${gameState.aiThought || `${currentPlayer.name} is calculating its next move...`}`
                     : `⏳ Waiting for ${currentPlayer.name}...`}
@@ -1436,11 +2121,20 @@ function DesktopHostApp() {
               )}
 
               <button
-                className={`btn btn-sm ${showTaunts ? 'btn-blue' : ''}`}
-                onClick={() => setShowTaunts(!showTaunts)}
-                title="Send 3D Emoji Taunt or Chat Bubble"
+                className="tray-sub-btn"
+                style={{
+                  position: 'relative',
+                  ...(showTaunts ? { background: 'var(--green-soft)', color: 'var(--green)' } : {})
+                }}
+                onClick={() => {
+                  setShowTaunts(!showTaunts);
+                  setUnreadChatCount(0);
+                }}
+                title="Send 3D Speech Bubble or Open Chat"
               >
-                <MessageCircle size={15} /> Chat
+                <MessageCircle size={15} />
+                <span>Chat</span>
+                {unreadChatCount > 0 && <span className="unread-badge">{unreadChatCount}</span>}
               </button>
             </div>
           </div>
@@ -1723,19 +2417,18 @@ function DesktopHostApp() {
             </h2>
             <p style={{ fontSize: 13, color: 'var(--ink-soft)', lineHeight: 1.5, marginBottom: 16 }}>
               {onlineRoom
-                ? onlineRoom.isHost
-                  ? `Leaving will close room ${onlineRoom.code} and disconnect all players.`
-                  : `You will leave room ${onlineRoom.code} and return to the lobby.`
+                ? `Step away and rejoin room ${onlineRoom.code} anytime without disturbing other players, or leave permanently.`
                 : 'Choose whether to save your progress for later or discard this match.'}
             </p>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              {!onlineRoom && gameState.phase !== 'gameover' && (
+              {gameState.phase !== 'gameover' && (
                 <button className="btn btn-gold" style={{ width: '100%' }} onClick={() => handleExitGame(false)}>
-                  <RotateCcw size={15} /> Save &amp; Exit to Lobby
+                  <RotateCcw size={15} />{' '}
+                  {onlineRoom ? `Step Away (Keep Room ${onlineRoom.code} Live)` : 'Save & Exit to Title'}
                 </button>
               )}
               <button className="btn btn-red" style={{ width: '100%' }} onClick={() => handleExitGame(true)}>
-                <LogOut size={15} /> {onlineRoom ? (onlineRoom.isHost ? 'End & Close Room' : 'Leave Match') : 'End & Discard Match'}
+                <LogOut size={15} /> {onlineRoom ? (onlineRoom.isHost ? 'End & Close Room for All' : 'Leave Match Permanently') : 'End & Discard Match'}
               </button>
               <button className="btn" style={{ width: '100%' }} onClick={() => setShowExitConfirm(false)}>
                 Cancel
@@ -1769,22 +2462,47 @@ function DesktopHostApp() {
 }
 
 export default function App() {
-  const joinCode =
+  const initialJoinCode =
     typeof window !== 'undefined'
       ? new URLSearchParams(window.location.search).get('join')
       : null;
 
-  if (joinCode) {
+  const [controllerView, setControllerView] = useState(() => {
+    if (initialJoinCode) {
+      return { active: true, roomCode: initialJoinCode, autoScan: false };
+    }
+    const savedPhone = loadPhoneSession();
+    const savedHostOrOnline = loadRoomSession();
+    if (savedPhone?.roomCode && !savedHostOrOnline) {
+      return { active: true, roomCode: savedPhone.roomCode, autoScan: false };
+    }
+    return { active: false, roomCode: '', autoScan: false };
+  });
+
+  if (controllerView.active) {
     return (
       <Suspense fallback={<div style={{ padding: 32, textAlign: 'center', color: '#f8f5ee' }}>Loading controller...</div>}>
-        <MobileController initialRoomCode={joinCode} />
+        <MobileController
+          initialRoomCode={controllerView.roomCode}
+          autoOpenScanner={controllerView.autoScan}
+          onExitToMainApp={() => {
+            if (typeof window !== 'undefined' && window.location.search.includes('join=')) {
+              window.history.replaceState({}, '', window.location.pathname);
+            }
+            setControllerView({ active: false, roomCode: '', autoScan: false });
+          }}
+        />
       </Suspense>
     );
   }
 
   return (
     <Suspense fallback={<div style={{ padding: 32, textAlign: 'center', color: '#f8f5ee' }}>Loading game...</div>}>
-      <DesktopHostApp />
+      <DesktopHostApp
+        onOpenPhoneController={() =>
+          setControllerView({ active: true, roomCode: '', autoScan: true })
+        }
+      />
     </Suspense>
   );
 }

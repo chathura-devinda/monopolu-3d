@@ -11,6 +11,29 @@ import {
 export const BANK_LOAN_AMOUNT = 300;
 export const BANK_LOAN_REPAY = 330;
 export const MAX_BANK_LOANS = 2;
+export const OFFICIAL_MAX_HOUSES = 32;
+export const OFFICIAL_MAX_HOTELS = 12;
+
+export function getBankBuildingsUsed(state) {
+  let houses = 0;
+  let hotels = 0;
+  for (const prop of Object.values(state.properties || {})) {
+    if (prop.houses === 5) hotels += 1;
+    else if (prop.houses > 0) houses += prop.houses;
+  }
+  return { houses, hotels };
+}
+
+export function getBankBuildingsRemaining(state) {
+  if (state.rulesMode !== 'official') {
+    return { houses: Infinity, hotels: Infinity };
+  }
+  const used = getBankBuildingsUsed(state);
+  return {
+    houses: Math.max(0, OFFICIAL_MAX_HOUSES - used.houses),
+    hotels: Math.max(0, OFFICIAL_MAX_HOTELS - used.hotels)
+  };
+}
 
 function shuffle(list) {
   const arr = [...list];
@@ -34,10 +57,12 @@ function createEmptyStats() {
 
 export function createInitialGameState(playerConfigs, options = {}) {
   const startingCash = options.startingCash ?? 1500;
-  const freeParkingJackpot = options.freeParkingJackpot ?? true;
+  const rulesMode = options.rulesMode === 'official' ? 'official' : 'house';
+  const freeParkingJackpot =
+    rulesMode === 'official' ? false : (options.freeParkingJackpot ?? true);
   const edition = options.edition || 'classic';
   const maxTurns = Number(options.maxTurns) || 0; // 0 = unlimited
-  const speedDie = Boolean(options.speedDie);
+  const speedDie = rulesMode === 'official' ? false : Boolean(options.speedDie);
 
   applyBoardEdition(edition);
 
@@ -84,6 +109,7 @@ export function createInitialGameState(playerConfigs, options = {}) {
 
   return {
     phase: 'roll',
+    rulesMode,
     edition,
     maxTurns,
     speedDie,
@@ -111,7 +137,11 @@ export function createInitialGameState(playerConfigs, options = {}) {
     log: [
       {
         id: Date.now(),
-        text: `Welcome to MONOPOLU 3D (${edLabel})! ${players[0].name} rolls first.`,
+        text: `Welcome to MONOPOLU 3D (${edLabel})! ${
+          players[0].name.trim().toLowerCase() === 'you'
+            ? 'You roll first.'
+            : `${players[0].name} rolls first.`
+        }`,
         type: 'system'
       }
     ],
@@ -198,7 +228,16 @@ export function canBuildHouse(state, playerId, spaceId) {
   if (groupSpaces.some((s) => state.properties[s.id].mortgaged)) return false;
 
   const minHouses = Math.min(...groupSpaces.map((s) => state.properties[s.id].houses));
-  return prop.houses <= minHouses;
+  if (prop.houses > minHouses) return false;
+
+  if (state.rulesMode === 'official') {
+    const remaining = getBankBuildingsRemaining(state);
+    if (prop.houses === 4) {
+      return remaining.hotels > 0;
+    }
+    return remaining.houses > 0;
+  }
+  return true;
 }
 
 export function canSellHouse(state, playerId, spaceId) {
@@ -303,6 +342,7 @@ function checkBankruptcyAndWin(state, playerId, creditorId = null) {
   }
 
   if (player.cash < 0) {
+    const owedShortfall = Math.abs(player.cash);
     player.bankrupt = true;
     const remainingCash = Math.max(0, player.cash);
     player.cash = 0;
@@ -310,6 +350,10 @@ function checkBankruptcyAndWin(state, playerId, creditorId = null) {
     if (creditorId) {
       const creditor = state.players.find((p) => p.id === creditorId);
       if (creditor) {
+        // Never pay the creditor phantom money the bankrupt player didn't actually have
+        if (state.rulesMode === 'official') {
+          creditor.cash = Math.max(0, creditor.cash - owedShortfall);
+        }
         creditor.cash += remainingCash;
         creditor.jailCards += player.jailCards;
       }
@@ -548,7 +592,10 @@ function resolveLanding(state, playerId, diceTotal) {
     const isChance = space.type === 'chance';
     const deck = isChance ? state.chanceDeck : state.chestDeck;
     const card = deck.shift();
-    deck.push(card);
+    // In Official Rules, Get Out of Jail Free stays out of the deck while held
+    if (!(state.rulesMode === 'official' && card.action === 'jailcard')) {
+      deck.push(card);
+    }
     state.activeCard = { deck: isChance ? 'chance' : 'chest', card };
     state.phase = 'card';
     state.log = addLog(
@@ -580,7 +627,11 @@ function resolveLanding(state, playerId, diceTotal) {
       return state;
     }
 
-    const rent = calculateRent(state, space.id, diceTotal);
+    let rent = calculateRent(state, space.id, diceTotal);
+    if (state.doubleRailroadRent && space.type === 'railroad') {
+      rent *= 2;
+      state.doubleRailroadRent = false;
+    }
     const owner = state.players.find((p) => p.id === prop.ownerId);
 
     // Check Rent-Immunity Pass!
@@ -659,6 +710,9 @@ export function resolveActiveCard(prevState) {
           target = idx;
           break;
         }
+      }
+      if (state.rulesMode === 'official' && card.targetType === 'railroad') {
+        state.doubleRailroadRent = true;
       }
       return movePlayerTo(state, player.id, target, true, diceTotal);
     }
@@ -851,6 +905,13 @@ export function useJailCard(prevState) {
   player.jailCards -= 1;
   player.inJail = false;
   player.jailTurns = 0;
+  if (state.rulesMode === 'official') {
+    state.chanceDeck.push({
+      id: `returned-jail-${Date.now()}`,
+      text: 'Get Out of Jail Free! Keep this card until needed.',
+      action: 'jailcard'
+    });
+  }
   state.log = addLog(state, `🃏 ${player.name} used a Get Out of Jail Free card!`, 'good');
   return state;
 }
@@ -907,6 +968,7 @@ export function toggleMortgageAction(prevState, playerId, spaceId) {
 
 export function takeBankLoanAction(prevState, playerId) {
   let state = cloneState(prevState);
+  if (state.rulesMode === 'official') return state;
   const player = state.players.find((p) => p.id === playerId);
   if (!player || player.bankrupt || (player.loans || 0) >= MAX_BANK_LOANS) return state;
 
@@ -1051,7 +1113,11 @@ export function endTurn(prevState) {
   }
 
   const nextPlayer = state.players[nextIdx];
-  state.log = addLog(state, `➡️ Turn ${state.turnNumber}: ${nextPlayer.name}'s turn.`, 'system');
+  const turnLabel =
+    nextPlayer.name.trim().toLowerCase() === 'you'
+      ? 'Your turn.'
+      : `${nextPlayer.name}'s turn.`;
+  state.log = addLog(state, `➡️ Turn ${state.turnNumber}: ${turnLabel}`, 'system');
   return state;
 }
 

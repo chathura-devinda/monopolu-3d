@@ -2,7 +2,8 @@ import { DurableObject } from 'cloudflare:workers';
 
 const ROOM_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const ROOM_IDLE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
-const TAUNT_COOLDOWN_MS = 1200;
+const TAUNT_COOLDOWN_MS = 650;
+const MAX_CHAT_HISTORY = 50;
 
 function generateRoomCode() {
   let code = '';
@@ -20,8 +21,9 @@ function sanitizeRoomCode(raw) {
 }
 
 /**
- * Per-room Durable Object using the WebSocket Hibernation API + SQLite storage.
- * One instance handles a single 4-letter game room (host + up to 4 players).
+ * Per-room Durable Object using WebSocket Hibernation API + SQLite storage.
+ * Supports seamless iOS Safari / mobile background wake-up reconnection,
+ * zombie-socket replacement, ping/pong keepalive, and non-disruptive host rejoin.
  */
 export class GameRoom extends DurableObject {
   constructor(ctx, env) {
@@ -37,9 +39,15 @@ export class GameRoom extends DurableObject {
           name TEXT NOT NULL,
           token_id TEXT NOT NULL,
           connected INTEGER NOT NULL DEFAULT 1,
-          joined_at INTEGER NOT NULL
+          joined_at INTEGER NOT NULL,
+          client_id TEXT
         );
       `);
+      try {
+        this.ctx.storage.sql.exec('ALTER TABLE players ADD COLUMN client_id TEXT');
+      } catch {
+        // Column already exists on upgraded DO instances
+      }
     });
   }
 
@@ -85,16 +93,37 @@ export class GameRoom extends DurableObject {
     }
   }
 
-  getPlayersPayload() {
+  getPlayersRows() {
     return this.ctx.storage.sql
-      .exec('SELECT id, name, token_id, connected FROM players ORDER BY joined_at ASC')
-      .toArray()
-      .map((r) => ({
-        id: r.id,
-        name: r.name,
-        tokenId: r.token_id,
-        connected: r.connected !== 0
-      }));
+      .exec('SELECT id, name, token_id, connected, client_id FROM players ORDER BY joined_at ASC')
+      .toArray();
+  }
+
+  getPlayersPayload() {
+    return this.getPlayersRows().map((r) => ({
+      id: r.id,
+      name: r.name,
+      tokenId: r.token_id,
+      connected: r.connected !== 0
+    }));
+  }
+
+  replaceStaleSockets({ playerId = null, replaceHost = false }, currentWs) {
+    for (const sock of this.ctx.getWebSockets()) {
+      if (sock === currentWs) continue;
+      const att = sock.deserializeAttachment();
+      if (!att) continue;
+      const matchesPlayer = playerId && att.playerId === playerId;
+      const matchesHost = replaceHost && att.role === 'host';
+      if (matchesPlayer || matchesHost) {
+        try {
+          sock.serializeAttachment({ ...att, replaced: true });
+          sock.close(1000, 'Replaced by reconnected session');
+        } catch {
+          // Ignore already-closed socket
+        }
+      }
+    }
   }
 
   sendJson(ws, payload) {
@@ -105,10 +134,9 @@ export class GameRoom extends DurableObject {
     }
   }
 
-  broadcast(payload, excludeWs = null, tags = null) {
+  broadcast(payload, excludeWs = null) {
     const raw = JSON.stringify(payload);
-    const sockets = tags ? this.ctx.getWebSockets(tags) : this.ctx.getWebSockets();
-    for (const sock of sockets) {
+    for (const sock of this.ctx.getWebSockets()) {
       if (sock === excludeWs) continue;
       try {
         sock.send(raw);
@@ -122,7 +150,7 @@ export class GameRoom extends DurableObject {
     const raw = JSON.stringify(payload);
     for (const sock of this.ctx.getWebSockets()) {
       const att = sock.deserializeAttachment();
-      if (att?.role === 'host') {
+      if (att?.role === 'host' && !att.replaced) {
         try {
           sock.send(raw);
         } catch {
@@ -151,6 +179,7 @@ export class GameRoom extends DurableObject {
     server.serializeAttachment({
       role: 'pending',
       playerId: null,
+      clientId: null,
       roomCode: initialRoomCode || this.getMeta('code', '')
     });
 
@@ -166,8 +195,15 @@ export class GameRoom extends DurableObject {
       return;
     }
 
-    const att = ws.deserializeAttachment() || { role: 'pending', playerId: null, roomCode: '' };
+    // 0. Keepalive heartbeat (prevents iOS Safari & mobile carriers from dropping idle sockets)
+    if (msg.type === 'ping') {
+      this.sendJson(ws, { type: 'pong', ts: Date.now() });
+      return;
+    }
+
+    const att = ws.deserializeAttachment() || { role: 'pending', playerId: null, clientId: null, roomCode: '' };
     const roomCode = sanitizeRoomCode(msg.roomCode || att.roomCode || this.getMeta('code', '')) || generateRoomCode();
+    const clientId = msg.clientId || att.clientId || null;
 
     // 1. Computer creates a Party / QR Host Display Room
     if (msg.type === 'create_party_host') {
@@ -175,9 +211,12 @@ export class GameRoom extends DurableObject {
       this.setMeta('code', roomCode);
       this.setMeta('isPartyMode', true);
       this.setMeta('created', true);
+      this.setMeta('hostClientId', clientId);
+      this.setMeta('hostPlayerId', '__HOST_DISPLAY__');
       this.setMeta('lastState', null);
+      this.setMeta('chatHistory', []);
 
-      ws.serializeAttachment({ role: 'host', playerId: '__HOST_DISPLAY__', roomCode });
+      ws.serializeAttachment({ role: 'host', playerId: '__HOST_DISPLAY__', clientId, roomCode });
 
       this.sendJson(ws, {
         type: 'party_room_created',
@@ -186,6 +225,42 @@ export class GameRoom extends DurableObject {
         serverPort: null,
         players: []
       });
+      await this.touchAlarm();
+      return;
+    }
+
+    // 1b. Host silently rejoins an existing Party or Online room after refresh / Wi-Fi blip
+    if (msg.type === 'rejoin_host') {
+      const isCreated = this.getMeta('created', false);
+      if (!isCreated) {
+        this.sendJson(ws, { type: 'error', code: 'ROOM_NOT_FOUND', message: `Room "${roomCode}" is no longer active.` });
+        return;
+      }
+      const isPartyMode = this.getMeta('isPartyMode', false);
+      const hostPlayerId = this.getMeta('hostPlayerId', isPartyMode ? '__HOST_DISPLAY__' : null);
+
+      this.replaceStaleSockets({ playerId: hostPlayerId, replaceHost: true }, ws);
+
+      if (hostPlayerId && hostPlayerId !== '__HOST_DISPLAY__') {
+        this.ctx.storage.sql.exec('UPDATE players SET connected = 1 WHERE id = ?', hostPlayerId);
+      }
+
+      ws.serializeAttachment({ role: 'host', playerId: hostPlayerId, clientId, roomCode });
+
+      const players = this.getPlayersPayload();
+      const lastState = this.getMeta('lastState', null);
+      const chatHistory = this.getMeta('chatHistory', []);
+      this.sendJson(ws, {
+        type: 'room_rejoined',
+        roomCode,
+        isHost: true,
+        isPartyMode,
+        playerId: hostPlayerId,
+        players,
+        state: lastState,
+        chatHistory
+      });
+      this.broadcast({ type: 'room_update', players }, ws);
       await this.touchAlarm();
       return;
     }
@@ -200,17 +275,21 @@ export class GameRoom extends DurableObject {
       this.setMeta('code', roomCode);
       this.setMeta('isPartyMode', false);
       this.setMeta('created', true);
+      this.setMeta('hostClientId', clientId);
+      this.setMeta('hostPlayerId', playerId);
       this.setMeta('lastState', null);
+      this.setMeta('chatHistory', []);
 
       this.ctx.storage.sql.exec(
-        'INSERT INTO players (id, name, token_id, connected, joined_at) VALUES (?, ?, ?, 1, ?)',
+        'INSERT INTO players (id, name, token_id, connected, joined_at, client_id) VALUES (?, ?, ?, 1, ?, ?)',
         playerId,
         name,
         tokenId,
-        Date.now()
+        Date.now(),
+        clientId
       );
 
-      ws.serializeAttachment({ role: 'host', playerId, roomCode });
+      ws.serializeAttachment({ role: 'host', playerId, clientId, roomCode });
 
       this.sendJson(ws, {
         type: 'room_created',
@@ -223,69 +302,106 @@ export class GameRoom extends DurableObject {
       return;
     }
 
-    // 3. Mobile phone or guest joins room
+    // 3. Mobile phone or guest joins / silently rejoins room
     if (msg.type === 'join_room' || msg.type === 'join_phone') {
       const isCreated = this.getMeta('created', false);
       if (!isCreated) {
         this.sendJson(ws, {
           type: 'error',
+          code: 'ROOM_NOT_FOUND',
           message: `Room "${roomCode}" not found. Check the room code on the host screen.`
         });
         return;
       }
 
-      const playersList = this.getPlayersPayload();
-      const requestedName = String(msg.name || '').trim() || `Player ${playersList.length + 1}`;
-      const existing = playersList.find(
-        (p) => p.name.toLowerCase() === requestedName.toLowerCase() && !p.connected
-      );
-      const duplicateActive = playersList.find(
-        (p) => p.name.toLowerCase() === requestedName.toLowerCase() && p.connected
-      );
-      if (duplicateActive) {
-        this.sendJson(ws, {
-          type: 'error',
-          message: `Name "${requestedName}" is already in this room. Pick another name.`
-        });
-        return;
-      }
+      const rows = this.getPlayersRows();
+      const lastState = this.getMeta('lastState', null);
+      const hostPlayerId = this.getMeta('hostPlayerId', null);
+      const requestedName = String(msg.name || '').trim() || `Player ${rows.length + 1}`;
+
+      // Match existing seat by:
+      // 1) persistent clientId (even if old zombie socket still looks connected!)
+      // 2) explicit playerId
+      // 3) matching name when disconnected OR during an already-started match
+      const existing =
+        (clientId && rows.find((r) => r.client_id && r.client_id === clientId)) ||
+        (msg.playerId && rows.find((r) => r.id === msg.playerId)) ||
+        rows.find(
+          (r) =>
+            r.name.toLowerCase() === requestedName.toLowerCase() &&
+            (r.connected === 0 || lastState !== null)
+        );
 
       let playerId;
       if (existing) {
-        this.ctx.storage.sql.exec(
-          'UPDATE players SET connected = 1, token_id = COALESCE(?, token_id) WHERE id = ?',
-          msg.tokenId || existing.tokenId,
-          existing.id
-        );
         playerId = existing.id;
+        // Close stale zombie socket without triggering a false disconnect
+        this.replaceStaleSockets({ playerId, replaceHost: playerId === hostPlayerId }, ws);
+        // Only update token before the match has started
+        const nextToken = !lastState && msg.tokenId ? msg.tokenId : existing.token_id;
+        this.ctx.storage.sql.exec(
+          'UPDATE players SET connected = 1, token_id = ?, client_id = COALESCE(?, client_id) WHERE id = ?',
+          nextToken,
+          clientId,
+          playerId
+        );
       } else {
-        if (playersList.length >= 4) {
-          this.sendJson(ws, { type: 'error', message: 'Room is full (max 4 players).' });
+        if (lastState !== null) {
+          this.sendJson(ws, {
+            type: 'error',
+            code: 'MATCH_IN_PROGRESS',
+            message: 'Match is already in progress. Enter your existing player name to rejoin your seat.'
+          });
           return;
         }
-        playerId = `p_${Date.now().toString(36)}_${playersList.length + 1}`;
+        const duplicateActive = rows.find(
+          (r) => r.name.toLowerCase() === requestedName.toLowerCase() && r.connected !== 0
+        );
+        if (duplicateActive) {
+          this.sendJson(ws, {
+            type: 'error',
+            code: 'DUPLICATE_NAME',
+            message: `Name "${requestedName}" is already in this room. Pick another name.`
+          });
+          return;
+        }
+        if (rows.length >= 8) {
+          this.sendJson(ws, { type: 'error', code: 'ROOM_FULL', message: 'Room is full (max 8 players).' });
+          return;
+        }
+        playerId = `p_${Date.now().toString(36)}_${rows.length + 1}`;
         this.ctx.storage.sql.exec(
-          'INSERT INTO players (id, name, token_id, connected, joined_at) VALUES (?, ?, ?, 1, ?)',
+          'INSERT INTO players (id, name, token_id, connected, joined_at, client_id) VALUES (?, ?, ?, 1, ?, ?)',
           playerId,
           requestedName,
           msg.tokenId || 'car',
-          Date.now()
+          Date.now(),
+          clientId
         );
       }
 
-      ws.serializeAttachment({ role: 'player', playerId, roomCode });
+      const isHostSeat = playerId === hostPlayerId;
+      ws.serializeAttachment({
+        role: isHostSeat ? 'host' : 'player',
+        playerId,
+        clientId,
+        roomCode
+      });
 
       const updatedPlayers = this.getPlayersPayload();
-      const lastState = this.getMeta('lastState', null);
+      const chatHistory = this.getMeta('chatHistory', []);
       this.sendJson(ws, {
         type: 'room_joined',
         roomCode,
         playerId,
+        isHost: isHostSeat,
         isPartyMode: this.getMeta('isPartyMode', false),
         players: updatedPlayers,
-        state: lastState
+        state: lastState,
+        chatHistory
       });
       this.broadcast({ type: 'room_update', players: updatedPlayers }, ws);
+      await this.touchAlarm();
       return;
     }
 
@@ -293,6 +409,7 @@ export class GameRoom extends DurableObject {
     if (msg.type === 'start_game') {
       this.setMeta('lastState', msg.state || null);
       this.broadcast({ type: 'game_started', state: msg.state });
+      await this.touchAlarm();
       return;
     }
 
@@ -303,7 +420,7 @@ export class GameRoom extends DurableObject {
       return;
     }
 
-    // 6. Mobile phone sends a controller action -> forwarded to Host PC
+    // 6. Mobile phone / guest sends a controller action -> forwarded to Host
     if (msg.type === 'player_action') {
       this.sendToHost({
         type: 'player_action',
@@ -314,43 +431,87 @@ export class GameRoom extends DurableObject {
       return;
     }
 
-    // 7. Quick chat / emoji taunt -> broadcast to all (with per-socket cooldown)
-    if (msg.type === 'chat_taunt') {
+    // 7. Advanced Room Chat / Quick Taunts / Mentions / Reactions -> persisted & broadcast
+    if (msg.type === 'chat_message' || msg.type === 'chat_taunt') {
       const now = Date.now();
       if (att.lastTauntAt && now - att.lastTauntAt < TAUNT_COOLDOWN_MS) {
         return;
       }
+      const cleanText = String(msg.text || '').trim().slice(0, 140);
+      if (!cleanText) return;
+
       ws.serializeAttachment({ ...att, lastTauntAt: now });
-      this.broadcast({
-        type: 'chat_taunt',
+
+      const entry = {
+        id: msg.id || `m_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
         playerId: msg.playerId || att.playerId,
-        playerName: msg.playerName,
-        text: String(msg.text || '').slice(0, 36)
+        playerName: String(msg.playerName || 'Player').slice(0, 20),
+        playerColor: msg.playerColor || null,
+        playerEmoji: msg.playerEmoji || null,
+        targetId: msg.targetId || null,
+        targetName: msg.targetName ? String(msg.targetName).slice(0, 20) : null,
+        kind: msg.kind || (msg.type === 'chat_taunt' ? 'taunt' : 'chat'),
+        text: cleanText,
+        ts: now
+      };
+
+      const history = [...this.getMeta('chatHistory', []), entry].slice(-MAX_CHAT_HISTORY);
+      this.setMeta('chatHistory', history);
+
+      this.broadcast({
+        type: 'chat_message',
+        message: entry,
+        // Keep top-level fields for backward compatibility
+        playerId: entry.playerId,
+        playerName: entry.playerName,
+        text: entry.text
       });
+      return;
+    }
+
+    // 8. Explicit player leave (only removes in lobby; during game marks offline so seat stays intact)
+    if (msg.type === 'leave_room') {
+      const targetId = msg.playerId || att.playerId;
+      if (targetId && targetId !== '__HOST_DISPLAY__') {
+        const lastState = this.getMeta('lastState', null);
+        if (!lastState) {
+          this.ctx.storage.sql.exec('DELETE FROM players WHERE id = ?', targetId);
+        } else {
+          this.ctx.storage.sql.exec('UPDATE players SET connected = 0 WHERE id = ?', targetId);
+        }
+        this.broadcast({ type: 'room_update', players: this.getPlayersPayload() }, ws);
+      }
+      return;
+    }
+
+    // 9. Explicit host close room (only fired when host clicks "End & Close Room")
+    if (msg.type === 'close_room' && att.role === 'host') {
+      this.broadcast({ type: 'room_closed', message: 'The host ended the room.' }, ws);
+      this.clearRoom();
     }
   }
 
   async webSocketClose(ws) {
     const att = ws.deserializeAttachment();
-    if (!att) return;
+    if (!att || att.replaced) return;
 
-    if (att.role === 'host') {
-      const isPartyMode = this.getMeta('isPartyMode', false);
-      if (isPartyMode || !this.getMeta('lastState', null)) {
-        this.broadcast({ type: 'error', message: 'Host disconnected.' }, ws);
-        this.clearRoom();
-        return;
-      }
-    }
-
+    // Never destroy the room on accidental socket close! Keep room alive so host & iOS phones can rejoin seamlessly.
     if (att.playerId && att.playerId !== '__HOST_DISPLAY__') {
-      const lastState = this.getMeta('lastState', null);
-      if (!lastState) {
-        this.ctx.storage.sql.exec('DELETE FROM players WHERE id = ?', att.playerId);
-      } else {
-        this.ctx.storage.sql.exec('UPDATE players SET connected = 0 WHERE id = ?', att.playerId);
+      // Check if another active socket already took over this playerId
+      const stillConnected = this.ctx.getWebSockets().some((s) => {
+        if (s === ws) return false;
+        const a = s.deserializeAttachment();
+        return a && !a.replaced && a.playerId === att.playerId;
+      });
+      if (!stillConnected) {
+        const lastState = this.getMeta('lastState', null);
+        if (!lastState && att.role !== 'host') {
+          this.ctx.storage.sql.exec('DELETE FROM players WHERE id = ?', att.playerId);
+        } else {
+          this.ctx.storage.sql.exec('UPDATE players SET connected = 0 WHERE id = ?', att.playerId);
+        }
+        this.broadcast({ type: 'room_update', players: this.getPlayersPayload() }, ws);
       }
-      this.broadcast({ type: 'room_update', players: this.getPlayersPayload() }, ws);
     }
   }
 

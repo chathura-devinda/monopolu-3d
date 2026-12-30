@@ -419,93 +419,288 @@ function createDieFaceTexture(value) {
 
 function buildTokenMesh(tokenId, colorHex) {
   const group = new THREE.Group();
-  const mainMat = new THREE.MeshStandardMaterial({
+  const mainMat = new THREE.MeshPhysicalMaterial({
     color: new THREE.Color(colorHex),
-    metalness: 0.72,
-    roughness: 0.18
+    metalness: 0.62,
+    roughness: 0.18,
+    clearcoat: 0.65,
+    clearcoatRoughness: 0.12
   });
   const brassMat = new THREE.MeshStandardMaterial({
     color: 0xeab308,
-    metalness: 0.9,
-    roughness: 0.16
+    metalness: 0.92,
+    roughness: 0.15
+  });
+  const silverMat = new THREE.MeshStandardMaterial({
+    color: 0xe2e8f0,
+    metalness: 0.88,
+    roughness: 0.18
   });
 
-  // Two-tier weighted chess-like pedestal base
-  const baseLower = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.29, 0.055, 28), brassMat);
-  baseLower.position.y = 0.028;
+  // Two-tier weighted pedestal base
+  const baseLower = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.27, 0.052, 28), brassMat);
+  baseLower.position.y = 0.026;
   baseLower.castShadow = true;
   group.add(baseLower);
 
-  const baseUpper = new THREE.Mesh(new THREE.CylinderGeometry(0.21, 0.25, 0.05, 28), mainMat);
-  baseUpper.position.y = 0.075;
+  const baseUpper = new THREE.Mesh(new THREE.CylinderGeometry(0.195, 0.23, 0.048, 28), mainMat);
+  baseUpper.position.y = 0.072;
   baseUpper.castShadow = true;
   group.add(baseUpper);
 
   if (tokenId === 'crown') {
-    const band = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.175, 0.18, 20), mainMat);
-    band.position.y = 0.19;
+    const band = new THREE.Mesh(new THREE.CylinderGeometry(0.195, 0.165, 0.17, 24), mainMat);
+    band.position.y = 0.18;
     band.castShadow = true;
     group.add(band);
+
+    const trim = new THREE.Mesh(new THREE.TorusGeometry(0.172, 0.018, 10, 24), brassMat);
+    trim.rotation.x = Math.PI / 2;
+    trim.position.y = 0.115;
+    group.add(trim);
+
     const cushion = new THREE.Mesh(
-      new THREE.SphereGeometry(0.15, 16, 12),
-      new THREE.MeshStandardMaterial({ color: 0x991b1b, roughness: 0.65 })
+      new THREE.SphereGeometry(0.15, 18, 12),
+      new THREE.MeshStandardMaterial({ color: 0x991b1b, roughness: 0.7 })
     );
-    cushion.position.y = 0.23;
+    cushion.scale.set(1, 0.85, 1);
+    cushion.position.y = 0.24;
     group.add(cushion);
+
+    const orbTop = new THREE.Mesh(new THREE.SphereGeometry(0.042, 12, 12), brassMat);
+    orbTop.position.y = 0.39;
+    group.add(orbTop);
+
     for (let i = 0; i < 6; i++) {
       const a = (i / 6) * Math.PI * 2;
-      const spike = new THREE.Mesh(new THREE.ConeGeometry(0.055, 0.22, 10), mainMat);
-      spike.position.set(Math.cos(a) * 0.155, 0.36, Math.sin(a) * 0.155);
+      const spike = new THREE.Mesh(new THREE.ConeGeometry(0.05, 0.22, 10), mainMat);
+      spike.position.set(Math.cos(a) * 0.16, 0.35, Math.sin(a) * 0.16);
+      spike.rotation.z = -Math.cos(a) * 0.18;
+      spike.rotation.x = Math.sin(a) * 0.18;
       spike.castShadow = true;
       group.add(spike);
-      const jewel = new THREE.Mesh(new THREE.SphereGeometry(0.034, 12, 12), brassMat);
-      jewel.position.set(Math.cos(a) * 0.155, 0.47, Math.sin(a) * 0.155);
-      group.add(jewel);
+
+      const pearl = new THREE.Mesh(new THREE.SphereGeometry(0.032, 12, 12), silverMat);
+      pearl.position.set(Math.cos(a) * 0.18, 0.46, Math.sin(a) * 0.18);
+      group.add(pearl);
+
+      const stud = new THREE.Mesh(new THREE.OctahedronGeometry(0.026, 0), brassMat);
+      stud.position.set(Math.cos(a) * 0.185, 0.175, Math.sin(a) * 0.185);
+      group.add(stud);
     }
   } else if (tokenId === 'car') {
-    const body = new THREE.Mesh(new RoundedBoxGeometry(0.32, 0.12, 0.54, 3, 0.035), mainMat);
-    body.position.y = 0.19;
-    body.castShadow = true;
-    group.add(body);
-    const cabin = new THREE.Mesh(new RoundedBoxGeometry(0.24, 0.11, 0.25, 3, 0.03), brassMat);
-    cabin.position.set(0, 0.29, -0.03);
+    const chassis = new THREE.Mesh(new RoundedBoxGeometry(0.3, 0.11, 0.56, 3, 0.035), mainMat);
+    chassis.position.y = 0.18;
+    chassis.castShadow = true;
+    group.add(chassis);
+
+    const cabin = new THREE.Mesh(new RoundedBoxGeometry(0.22, 0.11, 0.24, 3, 0.03), new THREE.MeshStandardMaterial({
+      color: 0x0f172a,
+      metalness: 0.7,
+      roughness: 0.15
+    }));
+    cabin.position.set(0, 0.275, -0.02);
     cabin.castShadow = true;
     group.add(cabin);
-    const wheelMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.7 });
-    [[-0.17, 0.16], [0.17, 0.16], [-0.17, -0.16], [0.17, -0.16]].forEach(([wx, wz]) => {
-      const wheel = new THREE.Mesh(new THREE.CylinderGeometry(0.072, 0.072, 0.055, 16), wheelMat);
+
+    // Rear spoiler wing
+    const spoiler = new THREE.Mesh(new THREE.BoxGeometry(0.31, 0.022, 0.08), brassMat);
+    spoiler.position.set(0, 0.275, -0.24);
+    group.add(spoiler);
+    [-0.1, 0.1].forEach((sx) => {
+      const strut = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.06, 0.035), brassMat);
+      strut.position.set(sx, 0.24, -0.24);
+      group.add(strut);
+    });
+
+    // Headlights
+    const lightMat = new THREE.MeshStandardMaterial({ color: 0xfef08a, emissive: 0xfacc15, emissiveIntensity: 1.2 });
+    [-0.095, 0.095].forEach((hx) => {
+      const hl = new THREE.Mesh(new THREE.SphereGeometry(0.026, 10, 10), lightMat);
+      hl.position.set(hx, 0.19, 0.27);
+      group.add(hl);
+    });
+
+    // Wheels with silver rims
+    const tireMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.75 });
+    [[-0.16, 0.16], [0.16, 0.16], [-0.16, -0.16], [0.16, -0.16]].forEach(([wx, wz]) => {
+      const wheel = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.068, 0.052, 16), tireMat);
       wheel.rotation.z = Math.PI / 2;
-      wheel.position.set(wx, 0.14, wz);
+      wheel.position.set(wx, 0.135, wz);
       wheel.castShadow = true;
       group.add(wheel);
+
+      const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.036, 0.058, 12), silverMat);
+      hub.rotation.z = Math.PI / 2;
+      hub.position.set(wx, 0.135, wz);
+      group.add(hub);
     });
   } else if (tokenId === 'tophat') {
-    const brim = new THREE.Mesh(new THREE.CylinderGeometry(0.27, 0.27, 0.038, 28), mainMat);
-    brim.position.y = 0.12;
+    const brim = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.26, 0.035, 28), mainMat);
+    brim.position.y = 0.115;
     brim.castShadow = true;
     group.add(brim);
-    const ribbon = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.18, 0.065, 28), brassMat);
-    ribbon.position.y = 0.17;
+
+    const ribbon = new THREE.Mesh(new THREE.CylinderGeometry(0.17, 0.17, 0.068, 28), brassMat);
+    ribbon.position.y = 0.165;
     group.add(ribbon);
-    const crown = new THREE.Mesh(new THREE.CylinderGeometry(0.195, 0.168, 0.34, 28), mainMat);
+
+    const buckle = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.055, 0.02), silverMat);
+    buckle.position.set(0, 0.165, 0.17);
+    group.add(buckle);
+
+    const crown = new THREE.Mesh(new THREE.CylinderGeometry(0.195, 0.16, 0.34, 28), mainMat);
     crown.position.y = 0.35;
     crown.castShadow = true;
     group.add(crown);
-  } else {
+
+    const topRim = new THREE.Mesh(new THREE.TorusGeometry(0.19, 0.015, 8, 24), brassMat);
+    topRim.rotation.x = Math.PI / 2;
+    topRim.position.y = 0.515;
+    group.add(topRim);
+  } else if (tokenId === 'diamond') {
+    // Fluted goblet stem + 4 claw prongs
+    const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.055, 0.14, 14), brassMat);
+    stem.position.y = 0.15;
+    group.add(stem);
+
+    for (let i = 0; i < 4; i++) {
+      const a = (i / 4) * Math.PI * 2 + Math.PI / 4;
+      const prong = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.02, 0.2, 8), brassMat);
+      prong.position.set(Math.cos(a) * 0.125, 0.28, Math.sin(a) * 0.125);
+      prong.rotation.z = -Math.cos(a) * 0.35;
+      prong.rotation.x = Math.sin(a) * 0.35;
+      group.add(prong);
+    }
+
     const gem = new THREE.Mesh(
-      new THREE.OctahedronGeometry(0.22, 0),
+      new THREE.OctahedronGeometry(0.205, 0),
       new THREE.MeshPhysicalMaterial({
         color: new THREE.Color(colorHex),
-        metalness: 0.2,
-        roughness: 0.08,
+        metalness: 0.15,
+        roughness: 0.05,
         clearcoat: 1.0,
-        clearcoatRoughness: 0.08
+        clearcoatRoughness: 0.05
       })
     );
-    gem.position.y = 0.36;
-    gem.scale.set(1, 1.38, 1);
+    gem.position.y = 0.38;
+    gem.scale.set(1, 1.32, 1);
     gem.castShadow = true;
     group.add(gem);
+  } else if (tokenId === 'rocket') {
+    const body = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.14, 0.32, 18), silverMat);
+    body.position.y = 0.29;
+    body.castShadow = true;
+    group.add(body);
+
+    const nose = new THREE.Mesh(new THREE.ConeGeometry(0.102, 0.18, 18), mainMat);
+    nose.position.y = 0.54;
+    nose.castShadow = true;
+    group.add(nose);
+
+    const windowRing = new THREE.Mesh(new THREE.TorusGeometry(0.044, 0.012, 8, 16), brassMat);
+    windowRing.position.set(0, 0.34, 0.118);
+    group.add(windowRing);
+    const windowGlass = new THREE.Mesh(
+      new THREE.SphereGeometry(0.04, 12, 12),
+      new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0284c7, emissiveIntensity: 0.9 })
+    );
+    windowGlass.position.set(0, 0.34, 0.108);
+    group.add(windowGlass);
+
+    for (let i = 0; i < 3; i++) {
+      const a = (i / 3) * Math.PI * 2;
+      const fin = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.16, 0.13), mainMat);
+      fin.position.set(Math.sin(a) * 0.14, 0.18, Math.cos(a) * 0.14);
+      fin.rotation.y = a;
+      fin.castShadow = true;
+      group.add(fin);
+    }
+
+    const flame = new THREE.Mesh(
+      new THREE.ConeGeometry(0.075, 0.1, 12),
+      new THREE.MeshStandardMaterial({ color: 0xf97316, emissive: 0xf59e0b, emissiveIntensity: 1.4 })
+    );
+    flame.rotation.x = Math.PI;
+    flame.position.y = 0.11;
+    group.add(flame);
+  } else if (tokenId === 'ship') {
+    const hull = new THREE.Mesh(new RoundedBoxGeometry(0.24, 0.11, 0.5, 3, 0.035), mainMat);
+    hull.position.y = 0.145;
+    hull.castShadow = true;
+    group.add(hull);
+
+    const cabin = new THREE.Mesh(new RoundedBoxGeometry(0.18, 0.08, 0.22, 2, 0.02), silverMat);
+    cabin.position.set(0, 0.22, -0.05);
+    group.add(cabin);
+
+    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.02, 0.42, 10), brassMat);
+    mast.position.set(0, 0.39, 0.02);
+    group.add(mast);
+
+    const sailMat = new THREE.MeshStandardMaterial({ color: 0xfaf6ee, roughness: 0.45, side: THREE.DoubleSide });
+    const mainSail = new THREE.Mesh(new THREE.ConeGeometry(0.12, 0.32, 3), sailMat);
+    mainSail.scale.set(0.22, 1, 1.1);
+    mainSail.position.set(0, 0.39, -0.06);
+    mainSail.rotation.y = Math.PI / 2;
+    group.add(mainSail);
+
+    const jib = new THREE.Mesh(new THREE.ConeGeometry(0.08, 0.24, 3), sailMat);
+    jib.scale.set(0.18, 1, 0.9);
+    jib.position.set(0, 0.33, 0.12);
+    jib.rotation.y = -Math.PI / 2;
+    group.add(jib);
+  } else if (tokenId === 'trophy') {
+    const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.065, 0.14, 16), brassMat);
+    stem.position.y = 0.15;
+    group.add(stem);
+
+    const cup = new THREE.Mesh(new THREE.CylinderGeometry(0.175, 0.085, 0.24, 22), mainMat);
+    cup.position.y = 0.33;
+    cup.castShadow = true;
+    group.add(cup);
+
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(0.172, 0.02, 10, 22), brassMat);
+    rim.rotation.x = Math.PI / 2;
+    rim.position.y = 0.45;
+    group.add(rim);
+
+    [-1, 1].forEach((side) => {
+      const handle = new THREE.Mesh(new THREE.TorusGeometry(0.08, 0.018, 8, 16, Math.PI * 1.15), brassMat);
+      handle.position.set(side * 0.155, 0.35, 0);
+      handle.rotation.z = side > 0 ? -Math.PI / 2 : Math.PI / 2;
+      group.add(handle);
+    });
+  } else {
+    // Chess Knight
+    const chest = new THREE.Mesh(new RoundedBoxGeometry(0.18, 0.24, 0.2, 3, 0.04), mainMat);
+    chest.position.set(0, 0.21, -0.02);
+    chest.castShadow = true;
+    group.add(chest);
+
+    const neck = new THREE.Mesh(new RoundedBoxGeometry(0.15, 0.22, 0.15, 3, 0.04), mainMat);
+    neck.position.set(0, 0.35, 0.02);
+    neck.rotation.x = 0.28;
+    neck.castShadow = true;
+    group.add(neck);
+
+    const snout = new THREE.Mesh(new RoundedBoxGeometry(0.13, 0.12, 0.24, 3, 0.035), mainMat);
+    snout.position.set(0, 0.42, 0.12);
+    snout.rotation.x = 0.18;
+    snout.castShadow = true;
+    group.add(snout);
+
+    const mane = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.28, 0.1), brassMat);
+    mane.position.set(0, 0.34, -0.08);
+    mane.rotation.x = 0.22;
+    group.add(mane);
+
+    [-0.048, 0.048].forEach((ex) => {
+      const ear = new THREE.Mesh(new THREE.ConeGeometry(0.028, 0.09, 6), brassMat);
+      ear.position.set(ex, 0.51, 0.02);
+      ear.rotation.x = 0.2;
+      group.add(ear);
+    });
   }
 
   return group;
@@ -586,34 +781,80 @@ function buildHotelMesh() {
   return g;
 }
 
-function createSpeechBubbleTexture(text, accentColor = '#1d6b4a') {
+function createSpeechBubbleTexture(text, accentColor = '#1d6b4a', senderName = '') {
   const canvas = document.createElement('canvas');
-  canvas.width = 512;
-  canvas.height = 140;
+  canvas.width = 576;
+  canvas.height = 192;
   const ctx = canvas.getContext('2d');
-  ctx.clearRect(0, 0, 512, 140);
+  ctx.clearRect(0, 0, 576, 192);
+
+  // Wrap message cleanly up to 2 lines (~64 chars)
+  ctx.font = '700 28px Inter, sans-serif';
+  const raw = String(text || '').trim();
+  const words = raw.split(/\s+/);
+  const lines = [];
+  let curr = '';
+  const maxW = 486;
+
+  for (const word of words) {
+    const candidate = curr ? `${curr} ${word}` : word;
+    if (ctx.measureText(candidate).width > maxW && curr) {
+      lines.push(curr);
+      curr = word;
+      if (lines.length === 2) break;
+    } else {
+      curr = candidate;
+    }
+  }
+  if (curr && lines.length < 2) {
+    lines.push(curr);
+  } else if (curr && lines.length === 2) {
+    lines[1] = `${lines[1].slice(0, 26)}…`;
+  }
+
+  const hasHeader = Boolean(senderName);
+  const boxH = lines.length > 1 || hasHeader ? 136 : 98;
+  const boxY = 152 - boxH;
 
   ctx.fillStyle = 'rgba(255, 253, 248, 0.98)';
   ctx.strokeStyle = accentColor;
-  ctx.lineWidth = 7;
+  ctx.lineWidth = 6;
 
   ctx.beginPath();
-  ctx.roundRect(24, 14, 464, 88, 36);
+  ctx.roundRect(24, boxY, 528, boxH, 28);
   ctx.fill();
   ctx.stroke();
 
+  // Speech pointer
   ctx.beginPath();
-  ctx.moveTo(236, 102);
-  ctx.lineTo(256, 130);
-  ctx.lineTo(276, 102);
+  ctx.moveTo(268, 152);
+  ctx.lineTo(288, 180);
+  ctx.lineTo(308, 152);
   ctx.closePath();
   ctx.fill();
 
-  ctx.fillStyle = '#18181b';
-  ctx.font = '800 34px Inter, sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(String(text).slice(0, 24), 256, 58);
+
+  if (hasHeader) {
+    ctx.fillStyle = accentColor;
+    ctx.font = '800 20px Inter, sans-serif';
+    ctx.fillText(String(senderName).toUpperCase().slice(0, 18), 288, boxY + 26);
+  }
+
+  ctx.fillStyle = '#18181b';
+  ctx.font = '700 28px Inter, sans-serif';
+  const textStartY = hasHeader
+    ? lines.length > 1
+      ? boxY + 64
+      : boxY + 80
+    : lines.length > 1
+    ? boxY + 46
+    : boxY + boxH / 2;
+
+  lines.forEach((line, idx) => {
+    ctx.fillText(line, 288, textStartY + idx * 36);
+  });
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -776,6 +1017,7 @@ export class BoardScene {
     this.cameraGoalTarget = null;
     this.userMovedCamera = false;
     this.reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+    this.rightPanelOpen = false;
     this.activePlayerId = null;
     this.viewerId = null; // whose deeds lie nearest the camera
     this.hudInsets = { top: 0, bottom: 0 };
@@ -1322,21 +1564,21 @@ export class BoardScene {
     this.deeds.reprint();
   }
 
-  spawnSpeechBubble(playerId, text) {
+  spawnSpeechBubble(playerId, text, senderName = '', accentColor = '#1d6b4a') {
     // Messages from the shared screen have no token, so they rise from the middle of the board
     const from = this.tokenMeshes[playerId]?.position ?? new THREE.Vector3();
-    const tex = createSpeechBubbleTexture(text);
+    const tex = createSpeechBubbleTexture(text, accentColor, senderName);
     const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
     const sprite = new THREE.Sprite(mat);
-    sprite.position.set(from.x, from.y + 1.35, from.z);
-    sprite.scale.set(2.9, 0.82, 1);
+    sprite.position.set(from.x, from.y + 1.45, from.z);
+    sprite.scale.set(3.3, 1.1, 1);
     sprite.renderOrder = 30;
     this.scene.add(sprite);
     this.floatingTexts.push({
       sprite,
       age: 0,
-      life: 3.2,
-      startY: from.y + 1.35,
+      life: 4.0,
+      startY: from.y + 1.45,
       followPlayerId: playerId
     });
   }
@@ -1578,11 +1820,16 @@ export class BoardScene {
 
   getTokenWorldPos(spaceId, slotIndex = 0) {
     const layout = getSpaceLayout(spaceId);
+    // Support up to 8 players cleanly without overlapping
     const offsets = [
-      [-0.24, 0.14],
-      [0.24, 0.14],
-      [-0.24, -0.22],
-      [0.24, -0.22]
+      [-0.28, 0.32],
+      [0.28, 0.32],
+      [-0.28, 0.04],
+      [0.28, 0.04],
+      [-0.28, -0.24],
+      [0.28, -0.24],
+      [-0.12, 0.46],
+      [0.12, 0.46]
     ];
     const [ox, oz] = offsets[slotIndex % offsets.length];
     const cos = Math.cos(layout.rotY);
@@ -1893,6 +2140,12 @@ export class BoardScene {
     }, delay);
   }
 
+  setRightPanelOpen(isOpen) {
+    if (this.rightPanelOpen === Boolean(isOpen)) return;
+    this.rightPanelOpen = Boolean(isOpen);
+    this.reframe();
+  }
+
   setCameraMode(mode) {
     this.cameraMode = mode;
     this.userMovedCamera = false;
@@ -1921,6 +2174,9 @@ export class BoardScene {
     const screenY = (z, pos, target) => screenAt(0, z, pos, target).y;
     const edge = BOARD_TOTAL / 2;
     const farEdge = -edge;
+    // The activity panel covers the right side except on phones, so stand back and aim beside the board
+    const beside = this.rightPanelOpen && this.container.clientWidth > 720;
+    const shift = beside ? 1.55 : 0;
     const origin = new THREE.Vector3();
     const top = Math.max(1 - (2 * (this.hudInsets.top + 8)) / height, screenY(farEdge, base, origin));
     const near = this.deeds.nearReach || edge;
@@ -1929,12 +2185,13 @@ export class BoardScene {
       : Math.min(-1 + (2 * this.hudInsets.bottom) / height, screenY(edge, base, origin));
 
     let pose = { pos: base.clone(), target: origin };
-    for (let zoom = 1; zoom <= 1.6; zoom += 0.02) {
+    for (let zoom = beside ? 1.12 : 1; zoom <= 1.6; zoom += 0.02) {
       for (let slide = 0; slide <= 3; slide += 0.15) {
-        const target = new THREE.Vector3(0, 0, slide);
+        const target = new THREE.Vector3(shift, 0, slide);
         pose = { pos: base.clone().multiplyScalar(zoom).add(target), target };
         if (screenY(near, pose.pos, target) >= bottom) {
-          const fits = screenAt(edge, edge, pose.pos, target).x <= 1;
+          const fits =
+            screenAt(edge, edge, pose.pos, target).x <= 1 && screenAt(-edge, edge, pose.pos, target).x >= -1;
           if (fits && screenY(farEdge, pose.pos, target) <= top) return pose;
           break;
         }

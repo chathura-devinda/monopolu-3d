@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180">
+  <defs>
+    <linearGradient id="skySL" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f9e6c9"/>
+      <stop offset="100%" stop-color="#f0c994"/>
+    </linearGradient>
+    <linearGradient id="seaSL" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1b7f8c"/>
+      <stop offset="100%" stop-color="#12555f"/>
+    </linearGradient>
+  </defs>
+  <rect width="320" height="180" fill="url(#skySL)"/>
+  <!-- Warm sun -->
+  <circle cx="96" cy="60" r="32" fill="#f59e0b" opacity="0.28"/>
+  <circle cx="96" cy="60" r="19" fill="#fbbf24" opacity="0.68"/>
+  <!-- Misty hills -->
+  <path d="M0,126 Q60,96 128,118 T260,112 L320,126 L320,152 L0,152 Z" fill="#3e8261" opacity="0.55"/>
+  <!-- Sigiriya Lion Rock -->
+  <path d="M62,134 L72,88 Q74,78 86,77 L146,76 Q158,76 164,86 L176,134 Z" fill="#7d4a31"/>
+  <path d="M84,77 L146,76 L152,88 L78,90 Z" fill="#5e3420"/>
+  <path d="M86,77 L144,76 L142,72 L88,73 Z" fill="#2d6e4e"/>
+  <!-- Colombo Lotus Tower silhouette -->
+  <g transform="translate(238,0)">
+    <rect x="-3" y="28" width="6" height="106" fill="#d64545"/>
+    <path d="M-2,64 Q-20,56 -16,42 Q-6,50 -2,58 Z" fill="#e05656"/>
+    <path d="M2,64 Q20,56 16,42 Q6,50 2,58 Z" fill="#e05656"/>
+    <ellipse cx="0" cy="48" rx="9" ry="13" fill="#1d6b4a"/>
+    <polygon points="0,12 -3,36 3,36" fill="#b92b27"/>
+    <rect x="-12" y="122" width="24" height="14" rx="2" fill="#8f2d2a"/>
+  </g>
+  <!-- Emerald jungle & palms -->
+  <path d="M0,132 Q84,116 172,132 T320,128 L320,150 L0,150 Z" fill="#1d6b4a"/>
+  <!-- Palm tree left -->
+  <path d="M36,144 Q42,114 34,92" stroke="#4a2e1b" stroke-width="5" fill="none" stroke-linecap="round"/>
+  <g fill="#145338">
+    <path d="M34,92 Q14,84 6,96 Q20,94 34,92 Z"/>
+    <path d="M34,92 Q18,74 10,78 Q24,82 34,92 Z"/>
+    <path d="M34,92 Q48,74 60,82 Q48,86 34,92 Z"/>
+    <path d="M34,92 Q56,88 64,102 Q48,96 34,92 Z"/>
+  </g>
+  <!-- Ocean foreground -->
+  <rect y="148" width="320" height="32" fill="url(#seaSL)"/>
+  <path d="M0,158 Q40,153 80,158 T160,158 T240,158 T320,158" stroke="#e0f2fe" stroke-width="2" fill="none" opacity="0.5"/>
+  <path d="M24,169 Q64,165 104,169 T184,169 T264,169" stroke="#e0f2fe" stroke-width="1.5" fill="none" opacity="0.35"/>
+</svg>

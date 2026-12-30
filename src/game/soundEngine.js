@@ -47,7 +47,6 @@ class SoundEngine {
   announce(rawText) {
     if (this.muted || !this.voiceEnabled) return;
     if (typeof window === 'undefined' || !window.speechSynthesis) return;
-    // Strip leading emojis for clean voice pronunciation
     const clean = String(rawText)
       .replace(/[^\p{L}\p{N}\s$,.!?'’-]/gu, '')
       .replace(/\s+/g, ' ')
@@ -56,8 +55,8 @@ class SoundEngine {
     try {
       window.speechSynthesis.cancel();
       const utter = new SpeechSynthesisUtterance(clean);
-      utter.rate = 1.08;
-      utter.pitch = 1.02;
+      utter.rate = 1.06;
+      utter.pitch = 1.0;
       utter.volume = 0.85;
       window.speechSynthesis.speak(utter);
     } catch {
@@ -76,7 +75,6 @@ class SoundEngine {
 
   startMusicLoop() {
     if (this.musicTimer) return;
-    // Smooth casino lounge jazz progression: Cmaj9 -> Am9 -> Dm9 -> G13
     const chords = [
       [261.63, 329.63, 392.0, 493.88, 587.33],
       [220.0, 261.63, 329.63, 392.0, 493.88],
@@ -94,7 +92,7 @@ class SoundEngine {
       const now = ctx.currentTime;
       const filter = ctx.createBiquadFilter();
       filter.type = 'lowpass';
-      filter.frequency.setValueAtTime(920, now);
+      filter.frequency.setValueAtTime(860, now);
       filter.connect(ctx.destination);
 
       notes.forEach((freq, idx) => {
@@ -103,7 +101,7 @@ class SoundEngine {
         osc.type = 'sine';
         osc.frequency.setValueAtTime(freq, now + idx * 0.04);
         gain.gain.setValueAtTime(0.0001, now + idx * 0.04);
-        gain.gain.exponentialRampToValueAtTime(0.018, now + idx * 0.04 + 0.18);
+        gain.gain.exponentialRampToValueAtTime(0.016, now + idx * 0.04 + 0.18);
         gain.gain.exponentialRampToValueAtTime(0.0001, now + 2.3);
         osc.connect(gain);
         gain.connect(filter);
