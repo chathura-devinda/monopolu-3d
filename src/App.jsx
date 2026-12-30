@@ -80,13 +80,12 @@ import {
 import DeedCard from './components/DeedCard';
 import LobbyModal from './components/LobbyModal';
 import StartScreen from './components/StartScreen';
-import { computeMVPAwards } from './components/StatsModal';
+import PropertyModal from './components/PropertyModal';
+import TradeModal from './components/TradeModal';
+import AuctionModal from './components/AuctionModal';
+import StatsModal, { computeMVPAwards } from './components/StatsModal';
 import QRJoinPanel from './components/QRJoinPanel';
 
-const PropertyModal = lazy(() => import('./components/PropertyModal'));
-const TradeModal = lazy(() => import('./components/TradeModal'));
-const AuctionModal = lazy(() => import('./components/AuctionModal'));
-const StatsModal = lazy(() => import('./components/StatsModal'));
 const MobileController = lazy(() => import('./components/MobileController'));
 
 const AUTOSAVE_KEY = 'monopolu3d_autosave_v2';
