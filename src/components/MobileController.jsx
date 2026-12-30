@@ -13,10 +13,20 @@ import {
   Trophy,
   ArrowDownCircle,
   ArrowUpCircle,
-  LogOut
+  LogOut,
+  QrCode,
+  ArrowLeft
 } from 'lucide-react';
+import QRScannerModal from './QRScannerModal';
 import { BOARD_SPACES, COLOR_GROUPS, TOKEN_STYLES, applyBoardEdition, isOwnable } from '../game/boardData';
-import { buildRoomWsUrl, getDefaultWsUrl } from '../game/network';
+import {
+  buildRoomWsUrl,
+  clearPhoneSession,
+  getDefaultWsUrl,
+  getOrCreateClientId,
+  loadPhoneSession,
+  savePhoneSession
+} from '../game/network';
 import {
   BANK_LOAN_AMOUNT,
   BANK_LOAN_REPAY,
@@ -31,32 +41,80 @@ import {
 } from '../game/monopolyEngine';
 
 const QUICK_TAUNTS = [
+  '🎲 Your turn!',
+  '🤝 Trade?',
   '💸 Pay up!',
+  '👏 Nice!',
   '😂 Haha!',
-  '😱 Oh no!',
-  '🤝 Deal?',
-  '🔥 Monopoly!',
-  '👑 Bow down!'
+  '🔥 Monopoly!'
 ];
 
-export default function MobileController({ initialRoomCode = '' }) {
+function formatTimeShort(ts) {
+  if (!ts) return '';
+  try {
+    return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return '';
+  }
+}
+
+export default function MobileController({
+  initialRoomCode = '',
+  autoOpenScanner = false,
+  onExitToMainApp = null
+}) {
   const wsRef = useRef(null);
+  const nameInputRef = useRef(null);
   const manualLeaveRef = useRef(false);
   const reconnectTimerRef = useRef(null);
   const reconnectAttemptsRef = useRef(0);
+  const lastPongRef = useRef(Date.now());
+  const sessionInfoRef = useRef(null);
+  const pendingActionRef = useRef(null);
+  const clientIdRef = useRef(getOrCreateClientId());
 
   const [roomCode, setRoomCode] = useState((initialRoomCode || '').toUpperCase());
-  const [name, setName] = useState(() => localStorage.getItem('monopolu_phone_name') || '');
+  const [name, setName] = useState(() => {
+    try {
+      return localStorage.getItem('monopolu_phone_name') || '';
+    } catch {
+      return '';
+    }
+  });
   const [tokenId, setTokenId] = useState('car');
   const [status, setStatus] = useState('');
   const [connected, setConnected] = useState(false);
+  const [hasJoinedRoom, setHasJoinedRoom] = useState(false);
 
   const [playerId, setPlayerId] = useState(null);
   const [lobbyPlayers, setLobbyPlayers] = useState([]);
   const [gameState, setGameState] = useState(null);
   const [tab, setTab] = useState('play'); // 'play' | 'land' | 'trade' | 'taunt'
   const [showExitConfirm, setShowExitConfirm] = useState(false);
+  const [showScanner, setShowScanner] = useState(Boolean(autoOpenScanner && !initialRoomCode));
+  const [shakeEnabled, setShakeEnabled] = useState(false);
+  const lastShakeRef = useRef(0);
   const [chatText, setChatText] = useState('');
+  const [chatTargetId, setChatTargetId] = useState('');
+  const [chatMessages, setChatMessages] = useState([]);
+  const [unreadChat, setUnreadChat] = useState(0);
+  const [chatToast, setChatToast] = useState(null);
+  const tabRef = useRef('play');
+  const chatEndRef = useRef(null);
+
+  useEffect(() => {
+    tabRef.current = tab;
+    if (tab === 'taunt') {
+      setUnreadChat(0);
+      setTimeout(() => chatEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
+    }
+  }, [tab]);
+
+  useEffect(() => {
+    if (tab === 'taunt') {
+      chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [chatMessages.length, tab]);
 
   // Trade form state
   const [tradeToId, setTradeToId] = useState('');
@@ -68,87 +126,98 @@ export default function MobileController({ initialRoomCode = '' }) {
 
   const serverUrl = getDefaultWsUrl();
 
-  const SESSION_KEY = 'monopolu_phone_session_v1';
-
-  useEffect(() => {
-    try {
-      const saved = JSON.parse(sessionStorage.getItem(SESSION_KEY) || 'null');
-      const targetCode = (initialRoomCode || '').toUpperCase();
-      if (saved && saved.roomCode === targetCode && saved.name) {
-        setName(saved.name);
-        if (saved.tokenId) setTokenId(saved.tokenId);
-        connectAndJoin(null, { roomCode: saved.roomCode, name: saved.name, tokenId: saved.tokenId });
-      }
-    } catch {
-      // Ignore storage errors
-    }
-    return () => {
-      manualLeaveRef.current = true;
-      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
-      if (wsRef.current) wsRef.current.close();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
   const connectAndJoin = (e, override = null) => {
     if (e) e.preventDefault();
-    const cleanCode = (override?.roomCode || roomCode).trim().toUpperCase();
-    const cleanName = (override?.name || name).trim() || 'Phone Player';
-    const chosenToken = override?.tokenId || tokenId;
+    const savedInfo = sessionInfoRef.current;
+    const cleanCode = (override?.roomCode || savedInfo?.roomCode || roomCode).trim().toUpperCase();
+    const cleanName = (override?.name || savedInfo?.name || name).trim() || 'Phone Player';
+    const chosenToken = override?.tokenId || savedInfo?.tokenId || tokenId;
+    const knownPlayerId = override?.playerId ?? savedInfo?.playerId ?? playerId ?? null;
+
     if (!cleanCode) {
       setStatus('Enter the 4-letter Room Code shown on the computer.');
       return;
     }
 
     manualLeaveRef.current = false;
+    sessionInfoRef.current = {
+      roomCode: cleanCode,
+      name: cleanName,
+      tokenId: chosenToken,
+      playerId: knownPlayerId
+    };
+
     if (reconnectTimerRef.current) {
       clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
     }
 
-    localStorage.setItem('monopolu_phone_name', cleanName);
-    setStatus('Connecting to host...');
+    try {
+      localStorage.setItem('monopolu_phone_name', cleanName);
+    } catch {
+      // Ignore Safari Private Browsing quota error
+    }
+
+    if (!hasJoinedRoom) {
+      setStatus('Connecting to host...');
+    }
 
     if (wsRef.current) {
+      const prev = wsRef.current;
+      wsRef.current = null;
+      prev.onclose = null;
+      prev.onerror = null;
       try {
-        wsRef.current.close();
+        prev.close();
       } catch {
         // Ignore close errors
       }
     }
 
-    const ws = new WebSocket(buildRoomWsUrl(serverUrl, cleanCode));
+    let ws;
+    try {
+      ws = new WebSocket(buildRoomWsUrl(serverUrl, cleanCode));
+    } catch {
+      setConnected(false);
+      scheduleReconnect();
+      return;
+    }
     wsRef.current = ws;
 
     ws.onopen = () => {
+      if (wsRef.current !== ws) return;
       reconnectAttemptsRef.current = 0;
+      lastPongRef.current = Date.now();
       ws.send(
         JSON.stringify({
           type: 'join_phone',
           roomCode: cleanCode,
           name: cleanName,
-          tokenId: chosenToken
+          tokenId: chosenToken,
+          playerId: knownPlayerId,
+          clientId: clientIdRef.current
         })
       );
     };
 
     ws.onerror = () => {
-      setStatus('Connection lost. Retrying...');
+      if (wsRef.current !== ws) return;
+      if (!hasJoinedRoom) {
+        setStatus('Connecting... retrying automatically');
+      }
     };
 
     ws.onclose = () => {
+      if (wsRef.current !== ws) return;
       setConnected(false);
-      if (!manualLeaveRef.current && reconnectAttemptsRef.current < 5) {
-        const delay = Math.min(8000, 1000 * Math.pow(2, reconnectAttemptsRef.current));
-        reconnectAttemptsRef.current += 1;
-        setStatus(`Reconnecting (${reconnectAttemptsRef.current}/5)...`);
-        reconnectTimerRef.current = setTimeout(() => {
-          connectAndJoin(null, { roomCode: cleanCode, name: cleanName, tokenId: chosenToken });
-        }, delay);
+      if (!manualLeaveRef.current) {
+        scheduleReconnect();
       }
     };
 
     ws.onmessage = (evt) => {
+      if (wsRef.current !== ws) return;
+      lastPongRef.current = Date.now();
       let msg;
       try {
         msg = JSON.parse(evt.data);
@@ -156,42 +225,206 @@ export default function MobileController({ initialRoomCode = '' }) {
         return;
       }
 
+      if (msg.type === 'pong') return;
+
       if (msg.type === 'room_joined') {
         setConnected(true);
+        setHasJoinedRoom(true);
         setPlayerId(msg.playerId);
         setLobbyPlayers(msg.players || []);
         setStatus('');
-        try {
-          sessionStorage.setItem(
-            SESSION_KEY,
-            JSON.stringify({ roomCode: cleanCode, name: cleanName, tokenId: chosenToken })
-          );
-        } catch {
-          // Ignore storage errors
+
+        const updatedSession = {
+          roomCode: cleanCode,
+          name: cleanName,
+          tokenId: chosenToken,
+          playerId: msg.playerId
+        };
+        sessionInfoRef.current = updatedSession;
+        savePhoneSession(updatedSession);
+
+        if (Array.isArray(msg.chatHistory)) {
+          setChatMessages(msg.chatHistory);
         }
         if (msg.state) {
           if (msg.state.edition) applyBoardEdition(msg.state.edition);
           setGameState(msg.state);
         }
+
+        // Flush any action the user tapped while iOS Safari was waking up!
+        if (pendingActionRef.current && ws.readyState === 1) {
+          const queued = pendingActionRef.current;
+          pendingActionRef.current = null;
+          ws.send(
+            JSON.stringify({
+              type: 'player_action',
+              roomCode: cleanCode,
+              playerId: msg.playerId,
+              action: queued.action,
+              payload: queued.payload
+            })
+          );
+        }
       } else if (msg.type === 'room_update') {
         setLobbyPlayers(msg.players || []);
       } else if (msg.type === 'game_started' || msg.type === 'sync_state') {
+        setConnected(true);
         if (msg.state?.edition) applyBoardEdition(msg.state.edition);
         setGameState(msg.state);
-      } else if (msg.type === 'error') {
+      } else if (msg.type === 'chat_message' || msg.type === 'chat_taunt') {
+        const entry = msg.message || {
+          id: `m_${Date.now()}_${Math.random()}`,
+          playerId: msg.playerId,
+          playerName: msg.playerName || 'Player',
+          text: msg.text,
+          ts: Date.now()
+        };
+        setChatMessages((prev) => {
+          if (prev.some((m) => m.id === entry.id)) return prev;
+          return [...prev, entry].slice(-50);
+        });
+        const myId = sessionInfoRef.current?.playerId;
+        if (tabRef.current !== 'taunt' && entry.playerId !== myId) {
+          setUnreadChat((c) => c + 1);
+          setChatToast(entry);
+          if (entry.targetId && entry.targetId === myId && navigator.vibrate) {
+            navigator.vibrate([35, 30, 35]);
+          }
+          setTimeout(() => {
+            setChatToast((curr) => (curr?.id === entry.id ? null : curr));
+          }, 3400);
+        }
+      } else if (msg.type === 'room_closed') {
         manualLeaveRef.current = true;
+        clearPhoneSession();
+        sessionInfoRef.current = null;
+        setConnected(false);
+        setHasJoinedRoom(false);
+        setGameState(null);
+        setStatus(msg.message || 'The host closed this room.');
+      } else if (msg.type === 'error') {
+        // Fatal room/join errors return cleanly to Join Screen; transient issues keep retrying
+        if (msg.code === 'ROOM_NOT_FOUND' || msg.code === 'DUPLICATE_NAME' || msg.code === 'ROOM_FULL' || msg.code === 'MATCH_IN_PROGRESS') {
+          manualLeaveRef.current = true;
+          clearPhoneSession();
+          sessionInfoRef.current = null;
+          setConnected(false);
+          setHasJoinedRoom(false);
+          setGameState(null);
+        }
         setStatus(msg.message);
       }
     };
   };
 
+  const scheduleReconnect = (immediate = false) => {
+    if (manualLeaveRef.current || !sessionInfoRef.current) return;
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    const delay = immediate
+      ? 60
+      : Math.min(5000, 500 * Math.pow(1.6, Math.min(reconnectAttemptsRef.current, 6)));
+    reconnectAttemptsRef.current += 1;
+    reconnectTimerRef.current = setTimeout(() => {
+      if (!manualLeaveRef.current && sessionInfoRef.current) {
+        connectAndJoin(null, sessionInfoRef.current);
+      }
+    }, delay);
+  };
+
+  // Auto-rejoin saved phone session + iOS Safari wake-up / BFCache / visibility / heartbeat hooks
+  useEffect(() => {
+    const targetCode = (initialRoomCode || '').toUpperCase();
+    const saved = loadPhoneSession(targetCode);
+    if (saved && saved.roomCode && saved.name) {
+      setRoomCode(saved.roomCode);
+      setName(saved.name);
+      if (saved.tokenId) setTokenId(saved.tokenId);
+      if (saved.playerId) setPlayerId(saved.playerId);
+      setHasJoinedRoom(true);
+      sessionInfoRef.current = saved;
+      connectAndJoin(null, saved);
+    }
+
+    const wakeUp = () => {
+      if (manualLeaveRef.current || !sessionInfoRef.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      reconnectAttemptsRef.current = 0;
+      const ws = wsRef.current;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        scheduleReconnect(true);
+      } else if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: 'ping' }));
+        } catch {
+          scheduleReconnect(true);
+        }
+      }
+    };
+
+    const heartbeat = setInterval(() => {
+      if (manualLeaveRef.current || !sessionInfoRef.current) return;
+      const ws = wsRef.current;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+          scheduleReconnect(true);
+        }
+        return;
+      }
+      if (ws.readyState === WebSocket.OPEN) {
+        // Detect iOS Safari silent dead socket (>28s with no pong/traffic)
+        if (Date.now() - lastPongRef.current > 28000) {
+          scheduleReconnect(true);
+          return;
+        }
+        try {
+          ws.send(JSON.stringify({ type: 'ping' }));
+        } catch {
+          scheduleReconnect(true);
+        }
+      }
+    }, 12000);
+
+    document.addEventListener('visibilitychange', wakeUp);
+    window.addEventListener('pageshow', wakeUp);
+    window.addEventListener('focus', wakeUp);
+    window.addEventListener('online', wakeUp);
+
+    return () => {
+      manualLeaveRef.current = true;
+      clearInterval(heartbeat);
+      document.removeEventListener('visibilitychange', wakeUp);
+      window.removeEventListener('pageshow', wakeUp);
+      window.removeEventListener('focus', wakeUp);
+      window.removeEventListener('online', wakeUp);
+      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+      if (wsRef.current) {
+        wsRef.current.onclose = null;
+        wsRef.current.close();
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const sendAction = (action, payload = {}) => {
-    if (!wsRef.current || wsRef.current.readyState !== 1 || !playerId) return;
-    if (navigator.vibrate) navigator.vibrate(25);
+    if (navigator.vibrate) {
+      if (action === 'roll') navigator.vibrate([25, 35, 25]);
+      else if (action === 'buy') navigator.vibrate([30, 20, 40]);
+      else navigator.vibrate(25);
+    }
+    const cleanCode = (sessionInfoRef.current?.roomCode || roomCode).trim().toUpperCase();
+    if (!wsRef.current || wsRef.current.readyState !== 1 || !playerId) {
+      // Queue tap during iOS Safari wake-up and trigger instant reconnect!
+      pendingActionRef.current = { action, payload };
+      scheduleReconnect(true);
+      return;
+    }
     wsRef.current.send(
       JSON.stringify({
         type: 'player_action',
-        roomCode: roomCode.trim().toUpperCase(),
+        roomCode: cleanCode,
         playerId,
         action,
         payload
@@ -199,16 +432,62 @@ export default function MobileController({ initialRoomCode = '' }) {
     );
   };
 
-  const sendTaunt = (text) => {
-    if (!wsRef.current || wsRef.current.readyState !== 1 || !text.trim()) return;
-    const clean = text.trim().slice(0, 32);
+  // Phone Shake-to-Roll listener
+  useEffect(() => {
+    if (!shakeEnabled || !connected || !gameState) return;
+    const onMotion = (evt) => {
+      const acc = evt.accelerationIncludingGravity || evt.acceleration;
+      if (!acc) return;
+      const mag = Math.hypot(acc.x || 0, acc.y || 0, acc.z || 0);
+      const now = Date.now();
+      if (mag > 22 && now - lastShakeRef.current > 1800) {
+        const curr = getCurrentPlayer(gameState);
+        if (curr?.id === playerId && gameState.phase === 'roll') {
+          lastShakeRef.current = now;
+          sendAction('roll');
+        }
+      }
+    };
+    window.addEventListener('devicemotion', onMotion);
+    return () => window.removeEventListener('devicemotion', onMotion);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shakeEnabled, connected, gameState, playerId]);
+
+  const toggleShake = async () => {
+    if (shakeEnabled) {
+      setShakeEnabled(false);
+      return;
+    }
+    if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
+      try {
+        const res = await DeviceMotionEvent.requestPermission();
+        if (res !== 'granted') return;
+      } catch {
+        return;
+      }
+    }
+    setShakeEnabled(true);
+  };
+
+  const sendTaunt = (text, kind = 'chat') => {
+    if (!wsRef.current || wsRef.current.readyState !== 1 || !String(text || '').trim()) return;
+    const clean = String(text).trim().slice(0, 140);
     if (navigator.vibrate) navigator.vibrate(20);
+    const activePlayers = gameState?.players || lobbyPlayers || [];
+    const me = activePlayers.find((p) => p.id === playerId);
+    const target = chatTargetId ? activePlayers.find((p) => p.id === chatTargetId) : null;
+
     wsRef.current.send(
       JSON.stringify({
-        type: 'chat_taunt',
-        roomCode: roomCode.trim().toUpperCase(),
+        type: 'chat_message',
+        roomCode: (sessionInfoRef.current?.roomCode || roomCode).trim().toUpperCase(),
         playerId,
-        playerName: myPlayer?.name || name || 'Player',
+        playerName: me?.name || name || 'Player',
+        playerColor: me?.color || null,
+        playerEmoji: me?.emoji || null,
+        targetId: target?.id || null,
+        targetName: target?.name || null,
+        kind,
         text: clean
       })
     );
@@ -217,17 +496,25 @@ export default function MobileController({ initialRoomCode = '' }) {
 
   const handleLeaveGame = () => {
     manualLeaveRef.current = true;
+    pendingActionRef.current = null;
+    sessionInfoRef.current = null;
     if (reconnectTimerRef.current) {
       clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
     }
-    try {
-      sessionStorage.removeItem(SESSION_KEY);
-    } catch {
-      // Ignore storage errors
-    }
+    clearPhoneSession();
     if (wsRef.current) {
       try {
+        if (wsRef.current.readyState === 1) {
+          wsRef.current.send(
+            JSON.stringify({
+              type: 'leave_room',
+              roomCode: roomCode.trim().toUpperCase(),
+              playerId
+            })
+          );
+        }
+        wsRef.current.onclose = null;
         wsRef.current.close();
       } catch {
         // Ignore close errors
@@ -235,26 +522,68 @@ export default function MobileController({ initialRoomCode = '' }) {
       wsRef.current = null;
     }
     setConnected(false);
+    setHasJoinedRoom(false);
     setPlayerId(null);
     setLobbyPlayers([]);
     setGameState(null);
+    setChatMessages([]);
+    setUnreadChat(0);
+    setChatTargetId('');
+    setChatToast(null);
     setTab('play');
     setShowExitConfirm(false);
     setStatus('');
   };
 
-  // --- JOIN SCREEN ---
-  if (!connected) {
+  const handleQRScanned = (scannedCode) => {
+    setShowScanner(false);
+    setRoomCode(scannedCode);
+    setStatus(`Scanned Room ${scannedCode}!`);
+    // If player already entered/saved their name, join immediately in 1 tap!
+    if (name.trim()) {
+      connectAndJoin(null, { roomCode: scannedCode, name: name.trim(), tokenId });
+    } else {
+      setTimeout(() => nameInputRef.current?.focus(), 80);
+    }
+  };
+
+  // --- JOIN SCREEN (only before joining; never kicks out during iOS Safari background blips!) ---
+  if (!hasJoinedRoom) {
     return (
       <div className="phone-shell">
-        <div className="phone-card" style={{ maxWidth: 420, margin: 'auto' }}>
-          <div style={{ textAlign: 'center', marginBottom: 18 }}>
-            <div className="brand-badge font-display" style={{ display: 'inline-block', fontSize: 20, padding: '6px 18px' }}>
+        <div className="phone-card" style={{ maxWidth: 420, width: 'calc(100% - 24px)', margin: 'auto' }}>
+          <div style={{ position: 'relative', textAlign: 'center', marginBottom: 16 }}>
+            {onExitToMainApp && (
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                style={{ position: 'absolute', left: -4, top: 0 }}
+                onClick={onExitToMainApp}
+              >
+                <ArrowLeft size={15} /> Menu
+              </button>
+            )}
+            <div className="brand-badge font-display" style={{ display: 'inline-block', fontSize: 18, padding: '6px 16px' }}>
               MONOPOLU 3D
             </div>
-            <p style={{ color: 'var(--muted)', fontSize: 13, marginTop: 8 }}>
-              📱 Mobile Phone Controller
+            <p style={{ color: 'var(--muted)', fontSize: 12.5, marginTop: 6 }}>
+              Phone Controller · Scan TV QR or Enter Code
             </p>
+          </div>
+
+          <button
+            type="button"
+            className="btn btn-gold"
+            style={{ width: '100%', padding: '13px', fontSize: 15, marginBottom: 12 }}
+            onClick={() => setShowScanner(true)}
+          >
+            <QrCode size={18} /> Scan TV QR Code
+          </button>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--muted)', fontSize: 11.5, marginBottom: 10 }}>
+            <span style={{ flex: 1, height: 1, background: 'var(--border)' }} />
+            <span>or enter room code</span>
+            <span style={{ flex: 1, height: 1, background: 'var(--border)' }} />
           </div>
 
           <form onSubmit={connectAndJoin} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -277,6 +606,7 @@ export default function MobileController({ initialRoomCode = '' }) {
                 Your Name
               </label>
               <input
+                ref={nameInputRef}
                 className="input"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
@@ -316,14 +646,21 @@ export default function MobileController({ initialRoomCode = '' }) {
             </div>
 
             {status && (
-              <p style={{ fontSize: 12, color: '#fbbf24', textAlign: 'center', marginTop: 2 }}>{status}</p>
+              <p style={{ fontSize: 12, color: 'var(--amber)', textAlign: 'center', marginTop: 2 }}>{status}</p>
             )}
 
-            <button type="submit" className="btn btn-gold" style={{ width: '100%', padding: '14px', fontSize: 16, marginTop: 4 }}>
-              <Wifi size={18} /> Join Big Screen Game
+            <button type="submit" className="btn" style={{ width: '100%', padding: '13px', fontSize: 15, marginTop: 2 }}>
+              <Wifi size={17} /> Join with Code
             </button>
           </form>
         </div>
+
+        {showScanner && (
+          <QRScannerModal
+            onDetected={handleQRScanned}
+            onClose={() => setShowScanner(false)}
+          />
+        )}
       </div>
     );
   }
@@ -336,7 +673,9 @@ export default function MobileController({ initialRoomCode = '' }) {
           <div className="brand-badge font-display" style={{ display: 'inline-block', fontSize: 18, marginBottom: 10 }}>
             ROOM {roomCode.toUpperCase()}
           </div>
-          <h2 style={{ fontSize: 20, marginBottom: 6 }}>You&apos;re Connected! 🎉</h2>
+          <h2 style={{ fontSize: 20, marginBottom: 6 }}>
+            {connected ? "You're Connected! 🎉" : 'Reconnecting to room...'}
+          </h2>
           <p style={{ fontSize: 13, color: 'var(--muted)', marginBottom: 16 }}>
             Look at the computer screen. Waiting for the host to start the game...
           </p>
@@ -440,8 +779,27 @@ export default function MobileController({ initialRoomCode = '' }) {
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
           <div style={{ textAlign: 'right' }}>
             <div style={{ fontWeight: 900, fontSize: 20, color: 'var(--green)', fontVariantNumeric: 'tabular-nums' }}>${myPlayer?.cash ?? 0}</div>
-            <div style={{ fontSize: 10, color: 'var(--gold)' }}>
-              Turn #{gameState.turnNumber} · {roomCode.toUpperCase()}
+            <div style={{ fontSize: 10, color: connected ? 'var(--gold)' : 'var(--amber)' }}>
+              {connected ? (
+                `Turn #${gameState.turnNumber} · ${roomCode.toUpperCase()}`
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => scheduleReconnect(true)}
+                  style={{
+                    background: 'var(--amber-soft)',
+                    border: '1px solid #e6cfa5',
+                    color: 'var(--amber)',
+                    borderRadius: 999,
+                    padding: '1px 7px',
+                    fontSize: 10,
+                    fontWeight: 700,
+                    cursor: 'pointer'
+                  }}
+                >
+                  Syncing · Tap to retry
+                </button>
+              )}
             </div>
           </div>
           <button
@@ -454,6 +812,39 @@ export default function MobileController({ initialRoomCode = '' }) {
           </button>
         </div>
       </div>
+
+      {/* Incoming Chat / @Mention Toast Banner (tap to jump to Chat) */}
+      {chatToast && tab !== 'taunt' && (
+        <button
+          type="button"
+          onClick={() => {
+            setChatToast(null);
+            setTab('taunt');
+          }}
+          style={{
+            margin: '8px 12px 0',
+            padding: '8px 12px',
+            borderRadius: 10,
+            border: chatToast.targetId === playerId ? '1px solid #d97706' : '1px solid var(--border-strong)',
+            background: chatToast.targetId === playerId ? 'var(--amber-soft)' : 'var(--surface)',
+            color: 'var(--ink)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+            fontSize: 12,
+            textAlign: 'left',
+            boxShadow: 'var(--shadow-sm)',
+            cursor: 'pointer'
+          }}
+        >
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            <strong>{chatToast.playerName}</strong>
+            {chatToast.targetName ? ` → @${chatToast.targetName}` : ''}: {chatToast.text}
+          </span>
+          <span style={{ color: 'var(--green)', fontWeight: 700, fontSize: 11, flexShrink: 0 }}>Reply</span>
+        </button>
+      )}
 
       {/* Main Scrollable Controller Body */}
       <div className="phone-body">
@@ -593,6 +984,13 @@ export default function MobileController({ initialRoomCode = '' }) {
                     onClick={() => sendAction('roll')}
                   >
                     <Dices size={24} /> ROLL 3D DICE
+                  </button>
+                  <button
+                    className={`btn btn-sm ${shakeEnabled ? 'btn-blue' : ''}`}
+                    style={{ width: '100%' }}
+                    onClick={toggleShake}
+                  >
+                    {shakeEnabled ? 'Shake-to-Roll ON (shake phone!)' : 'Enable Shake-to-Roll'}
                   </button>
 
                   {myPlayer?.inJail && (
@@ -937,34 +1335,122 @@ export default function MobileController({ initialRoomCode = '' }) {
           </div>
         )}
 
-        {/* TAB 4: TAUNT / 3D CHAT */}
+        {/* TAB 4: LIVE ROOM CHAT, @MENTIONS & 3D SPEECH BUBBLES */}
         {tab === 'taunt' && (
-          <div className="phone-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ fontWeight: 800, color: 'var(--gold)', fontSize: 15 }}>
-              Pop a 3D Speech Bubble on the TV!
+          <div
+            className="phone-card"
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+              minHeight: 'calc(100vh - 185px)',
+              maxHeight: 'calc(100vh - 165px)'
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ fontWeight: 800, color: 'var(--ink)', fontSize: 14.5 }}>
+                Table Chat &amp; 3D Bubbles
+              </div>
+              <span style={{ fontSize: 11, color: 'var(--muted)' }}>Shows on TV &amp; phones</span>
             </div>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 8 }}>
+
+            {/* Live Message Thread */}
+            <div
+              style={{
+                flex: 1,
+                minHeight: 160,
+                overflowY: 'auto',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6,
+                padding: '6px 2px'
+              }}
+            >
+              {chatMessages.length === 0 ? (
+                <div className="chat-empty">
+                  No messages yet. Tap a quick reaction or @mention a friend to pop a 3D bubble over your token!
+                </div>
+              ) : (
+                chatMessages.map((m) => {
+                  const isMine = m.playerId === playerId;
+                  const mentionsMe = m.targetId && m.targetId === playerId;
+                  return (
+                    <div
+                      key={m.id}
+                      className={`chat-msg-card ${isMine ? 'is-mine' : ''} ${mentionsMe ? 'mention-me' : ''}`}
+                    >
+                      <div className="chat-msg-meta">
+                        <span className="chat-msg-author">
+                          <span>{m.playerEmoji || '💬'}</span>
+                          <strong>{isMine ? 'You' : m.playerName}</strong>
+                          {m.targetName && <span className="chat-mention-pill">@{m.targetName}</span>}
+                        </span>
+                        <span className="chat-msg-time">{formatTimeShort(m.ts)}</span>
+                      </div>
+                      <div className="chat-msg-body">{m.text}</div>
+                    </div>
+                  );
+                })
+              )}
+              <div ref={chatEndRef} />
+            </div>
+
+            {/* @Mention Target Selector */}
+            <div className="chat-target-strip">
+              <button
+                type="button"
+                className={`chat-target-chip ${!chatTargetId ? 'active' : ''}`}
+                onClick={() => setChatTargetId('')}
+              >
+                Everyone
+              </button>
+              {tradePartners.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className={`chat-target-chip ${chatTargetId === p.id ? 'active' : ''}`}
+                  onClick={() => setChatTargetId(chatTargetId === p.id ? '' : p.id)}
+                >
+                  @{p.name}
+                </button>
+              ))}
+            </div>
+
+            {/* Quick Reactions */}
+            <div className="chat-quick-strip">
               {QUICK_TAUNTS.map((t) => (
-                <button key={t} className="btn" style={{ padding: '14px 8px' }} onClick={() => sendTaunt(t)}>
+                <button
+                  key={t}
+                  type="button"
+                  className="chat-quick-chip"
+                  style={{ padding: '6px 10px', fontSize: 12 }}
+                  onClick={() => sendTaunt(t, 'taunt')}
+                >
                   {t}
                 </button>
               ))}
             </div>
+
+            {/* Message Input */}
             <form
-              style={{ display: 'flex', gap: 8, marginTop: 4 }}
+              style={{ display: 'flex', gap: 8 }}
               onSubmit={(e) => {
                 e.preventDefault();
-                sendTaunt(chatText);
+                sendTaunt(chatText, 'chat');
               }}
             >
               <input
                 className="input"
-                placeholder="Custom message..."
+                placeholder={
+                  chatTargetId
+                    ? `Message @${gameState.players.find((p) => p.id === chatTargetId)?.name || 'player'}...`
+                    : 'Write a message...'
+                }
                 value={chatText}
                 onChange={(e) => setChatText(e.target.value)}
-                maxLength={32}
+                maxLength={140}
               />
-              <button type="submit" className="btn btn-gold">
+              <button type="submit" className="btn btn-gold" disabled={!chatText.trim()}>
                 <Send size={16} />
               </button>
             </form>
@@ -1001,16 +1487,27 @@ export default function MobileController({ initialRoomCode = '' }) {
           { id: 'play', label: 'Play', icon: Dices },
           { id: 'land', label: `Land (${ownedSpaces.length})`, icon: Home },
           { id: 'trade', label: 'Trade', icon: Handshake },
-          { id: 'taunt', label: 'Taunt', icon: MessageCircle }
+          { id: 'taunt', label: 'Chat', icon: MessageCircle, badge: unreadChat }
         ].map((item) => {
           const Icon = item.icon;
           return (
             <button
               key={item.id}
               className={`phone-nav-btn ${tab === item.id ? 'active' : ''}`}
+              style={{ position: 'relative' }}
               onClick={() => setTab(item.id)}
             >
-              <Icon size={18} />
+              <div style={{ position: 'relative', display: 'inline-flex' }}>
+                <Icon size={18} />
+                {item.badge > 0 && (
+                  <span
+                    className="unread-badge"
+                    style={{ position: 'absolute', top: -6, right: -12 }}
+                  >
+                    {item.badge}
+                  </span>
+                )}
+              </div>
               <span>{item.label}</span>
             </button>
           );

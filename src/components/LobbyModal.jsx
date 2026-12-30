@@ -15,7 +15,8 @@ import {
   ChevronUp,
   Settings2,
   Bot,
-  User
+  User,
+  ArrowLeft
 } from 'lucide-react';
 import { TOKEN_STYLES, BOARD_EDITIONS } from '../game/boardData';
 import { AI_PROFILES } from '../game/aiEngine';
@@ -23,6 +24,9 @@ import { getDefaultWsUrl } from '../game/network';
 import QRJoinPanel from './QRJoinPanel';
 
 export default function LobbyModal({
+  initialMode = 'qr',
+  initialEdition = 'classic',
+  onBack,
   savedMatch,
   onResumeSaved,
   onDiscardSaved,
@@ -37,14 +41,15 @@ export default function LobbyModal({
   onStartOnlineGame,
   onLeaveRoom
 }) {
-  const [mode, setMode] = useState('qr'); // 'qr' | 'local' | 'online'
+  const [mode, setMode] = useState(initialMode); // 'qr' | 'local' | 'online'
   const [players, setPlayers] = useState([
     { id: 'p1', name: 'You', isAI: false, aiDifficulty: 'hard', tokenId: 'crown' },
     { id: 'p2', name: 'Friend', isAI: false, aiDifficulty: 'hard', tokenId: 'car' }
   ]);
   const [startingCash, setStartingCash] = useState(1500);
   const [freeParkingJackpot, setFreeParkingJackpot] = useState(true);
-  const [edition, setEdition] = useState('classic');
+  const [rulesMode, setRulesMode] = useState('house'); // 'house' | 'official'
+  const [edition, setEdition] = useState(initialEdition);
   const [maxTurns, setMaxTurns] = useState(0);
   const [speedDie, setSpeedDie] = useState(false);
 
@@ -66,7 +71,7 @@ export default function LobbyModal({
   };
 
   const addPlayer = () => {
-    if (players.length >= 4) return;
+    if (players.length >= 8) return;
     const used = new Set(players.map((p) => p.tokenId));
     const nextToken = TOKEN_STYLES.find((t) => !used.has(t.id)) || TOKEN_STYLES[0];
     setPlayers([
@@ -90,19 +95,37 @@ export default function LobbyModal({
     setPlayers(players.map((p, i) => (i === idx ? { ...p, ...patch } : p)));
   };
 
-  const gameOptions = { startingCash, freeParkingJackpot, edition, maxTurns, speedDie };
+  const gameOptions = {
+    rulesMode,
+    startingCash,
+    freeParkingJackpot: rulesMode === 'official' ? false : freeParkingJackpot,
+    edition,
+    maxTurns,
+    speedDie: rulesMode === 'official' ? false : speedDie
+  };
 
   return (
     <div className="modal-backdrop">
       <div className="modal-card" role="dialog" aria-modal="true" aria-label="Game Setup">
-        {/* Clean Brand Header */}
-        <div className="lobby-brand-row">
+        {/* Clean Brand Header with Back */}
+        <div className="lobby-brand-row" style={{ position: 'relative' }}>
+          {onBack && !onlineRoom && (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={onBack}
+              style={{ position: 'absolute', left: 0, top: 0 }}
+              title="Back to Start Screen"
+            >
+              <ArrowLeft size={15} /> Back
+            </button>
+          )}
           <div className="lobby-logo">
             <span>MONOPOLU</span>
             <span className="lobby-logo-tag">3D</span>
           </div>
           <p className="lobby-subtitle">
-            Play on this screen, with phones, or online.
+            Set up your table and start playing.
           </p>
         </div>
 
@@ -171,26 +194,30 @@ export default function LobbyModal({
           </button>
         </div>
 
-        {/* Game Rules Row */}
-        <div className="lobby-rules-grid">
-          <div>
-            <label className="lobby-field-label" htmlFor="lobby-edition">
-              Edition
-            </label>
-            <select
-              id="lobby-edition"
-              className="input"
-              value={edition}
-              onChange={(e) => setEdition(e.target.value)}
-            >
-              {Object.values(BOARD_EDITIONS).map((ed) => (
-                <option key={ed.id} value={ed.id}>
-                  {ed.label}
-                </option>
-              ))}
-            </select>
+        {/* Illustrated Edition Picker */}
+        <div style={{ marginBottom: 12 }}>
+          <span className="lobby-field-label">Edition</span>
+          <div className="lobby-edition-cards">
+            {[
+              { id: 'classic', label: 'Classic', img: '/images/edition-classic.jpg' },
+              { id: 'srilanka', label: 'Sri Lanka', img: '/images/edition-srilanka.jpg' },
+              { id: 'global', label: 'World Capitals', img: '/images/edition-global.jpg' }
+            ].map((ed) => (
+              <button
+                key={ed.id}
+                type="button"
+                className={`edition-card ${edition === ed.id ? 'active' : ''}`}
+                onClick={() => setEdition(ed.id)}
+              >
+                <img src={ed.img} alt={`${ed.label} Edition`} />
+                <span>{ed.label}</span>
+              </button>
+            ))}
           </div>
+        </div>
 
+        {/* Game Rules Row */}
+        <div className="lobby-rules-grid" style={{ gridTemplateColumns: 'repeat(2, minmax(0, 1fr))' }}>
           <div>
             <label className="lobby-field-label" htmlFor="lobby-length">
               Length
@@ -223,6 +250,44 @@ export default function LobbyModal({
               <option value={2500}>$2,500</option>
             </select>
           </div>
+        </div>
+
+        {/* Rules Preset Switch */}
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 8,
+            padding: '8px 10px',
+            borderRadius: 10,
+            background: 'var(--surface-muted)',
+            border: '1px solid var(--border)',
+            marginBottom: 14
+          }}
+        >
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button
+              type="button"
+              className={`btn btn-sm ${rulesMode === 'house' ? 'btn-gold' : ''}`}
+              onClick={() => setRulesMode('house')}
+            >
+              House Rules
+            </button>
+            <button
+              type="button"
+              className={`btn btn-sm ${rulesMode === 'official' ? 'btn-gold' : ''}`}
+              onClick={() => setRulesMode('official')}
+            >
+              Official Rules
+            </button>
+          </div>
+          <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+            {rulesMode === 'official'
+              ? '32 houses / 12 hotels · 2× RR card · No loans'
+              : 'Jackpot, loans & optional Speed Die'}
+          </span>
         </div>
 
         {/* TAB 1: PHONE QR */}
@@ -305,7 +370,7 @@ export default function LobbyModal({
                       gap: 6
                     }}
                   >
-                    <Smartphone size={14} /> Connected ({onlinePlayers.length}/4)
+                    <Smartphone size={14} /> Connected ({onlinePlayers.length}/8)
                   </div>
 
                   {onlinePlayers.length === 0 ? (
@@ -441,8 +506,8 @@ export default function LobbyModal({
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-              <button className="btn btn-sm" disabled={players.length >= 4} onClick={addPlayer}>
-                <Plus size={14} /> Add player ({players.length}/4)
+              <button className="btn btn-sm" disabled={players.length >= 8} onClick={addPlayer}>
+                <Plus size={14} /> Add player ({players.length}/8)
               </button>
 
               <div className="lobby-rule-toggles">

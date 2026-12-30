@@ -15,7 +15,11 @@ export const TOKEN_STYLES = [
   { id: 'crown', name: 'Royal Crown', color: '#F59E0B', accent: '#FEF3C7', emoji: '👑' },
   { id: 'car', name: 'GT Roadster', color: '#EF4444', accent: '#FEE2E2', emoji: '🏎️' },
   { id: 'tophat', name: 'Tycoon Hat', color: '#38BDF8', accent: '#E0F2FE', emoji: '🎩' },
-  { id: 'diamond', name: 'Star Diamond', color: '#10B981', accent: '#D1FAE5', emoji: '💎' }
+  { id: 'diamond', name: 'Star Diamond', color: '#10B981', accent: '#D1FAE5', emoji: '💎' },
+  { id: 'rocket', name: 'Apollo Rocket', color: '#8B5CF6', accent: '#EDE9FE', emoji: '🚀' },
+  { id: 'ship', name: 'Grand Yacht', color: '#06B6D4', accent: '#CFFAFE', emoji: '⛵' },
+  { id: 'trophy', name: 'Champion Cup', color: '#F97316', accent: '#FFEDD5', emoji: '🏆' },
+  { id: 'knight', name: 'Chess Knight', color: '#EC4899', accent: '#FCE7F3', emoji: '♞' }
 ];
 
 export const BOARD_EDITIONS = {
