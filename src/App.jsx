@@ -22,7 +22,8 @@ import {
   QrCode,
   LogOut
 } from 'lucide-react';
-import { BoardScene } from './engine/BoardScene';
+import { BoardScene, MIN_SHAKE_MS } from './engine/BoardScene';
+import { createThrowSpec, planThrow } from './engine/diceThrow';
 import {
   BOARD_SPACES,
   BOARD_EDITIONS,
@@ -62,7 +63,9 @@ import {
   generateProactiveTrade
 } from './game/aiEngine';
 import { soundEngine } from './game/soundEngine';
+import { buzz } from './game/haptics';
 import { buildRoomWsUrl, generateRoomCode } from './game/network';
+import DeedCard from './components/DeedCard';
 import LobbyModal from './components/LobbyModal';
 import { computeMVPAwards } from './components/StatsModal';
 import QRJoinPanel from './components/QRJoinPanel';
@@ -74,6 +77,12 @@ const StatsModal = lazy(() => import('./components/StatsModal'));
 const MobileController = lazy(() => import('./components/MobileController'));
 
 const AUTOSAVE_KEY = 'monopolu3d_autosave_v2';
+
+// A moment to read the dice before the token sets off
+const READ_DICE_MS = 420;
+const FULL_SHAKE_MS = 1300;
+
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const QUICK_TAUNTS = [
   '💸 Pay up!',
@@ -94,15 +103,21 @@ function DesktopHostApp() {
   const canvasRef = useRef(null);
   const sceneRef = useRef(null);
   const wsRef = useRef(null);
-  const gameStateRef = useRef(null);
   const onlineRoomRef = useRef(null);
 
+  // `gameStateRef` is the real game: rules run on it and it is updated the instant something happens.
+  // `gameState` is what the table shows. It catches up only once the dice and tokens have come to
+  // rest (see applyState), so the HUD never gives away a result before the board does.
+  const gameStateRef = useRef(null);
   const [gameState, setGameState] = useState(null);
-  const [showQRModal, setShowQRModal] = useState(false);
+  const pendingViewsRef = useRef([]);
+  const presentingRef = useRef(false);
+  const presentRunRef = useRef(0);
+  const phoneQueueRef = useRef([]);
+  const [busy, setBusy] = useState(false);
+  const [diceShown, setDiceShown] = useState([1, 1]);
 
-  useEffect(() => {
-    gameStateRef.current = gameState;
-  }, [gameState]);
+  const [showQRModal, setShowQRModal] = useState(false);
   const [savedMatch, setSavedMatch] = useState(() => {
     try {
       const raw = localStorage.getItem(AUTOSAVE_KEY);
@@ -113,6 +128,9 @@ function DesktopHostApp() {
   });
 
   const [selectedSpaceId, setSelectedSpaceId] = useState(null);
+  const topBarRef = useRef(null);
+  const dockRef = useRef(null);
+  const playerCardsRef = useRef(null);
   const [showProperties, setShowProperties] = useState(false);
   const [showTrade, setShowTrade] = useState(false);
   const [tradeDraft, setTradeDraft] = useState(null);
@@ -126,7 +144,9 @@ function DesktopHostApp() {
   const [voiceOn, setVoiceOn] = useState(false);
   const [themeId, setThemeId] = useState('casino');
   const [cameraMode, setCameraMode] = useState('overview');
-  const [rollingLock, setRollingLock] = useState(false);
+  const [shaking, setShaking] = useState(false);
+  const shakeStartRef = useRef(null);
+  const diceControlsRef = useRef({});
 
   // Online multiplayer state
   const [onlineRoom, setOnlineRoom] = useState(null);
@@ -145,7 +165,24 @@ function DesktopHostApp() {
   useEffect(() => {
     if (!canvasRef.current) return;
     const board = new BoardScene(canvasRef.current, {
-      onTileSelect: (spaceId) => setSelectedSpaceId(spaceId)
+      onTileSelect: (spaceId) => {
+        if (isOwnable(BOARD_SPACES[spaceId])) soundEngine.card();
+        setSelectedSpaceId(spaceId);
+      },
+      onDiceGrab: () => diceControlsRef.current.begin(),
+      onDiceRelease: (gesture) => diceControlsRef.current.release(gesture),
+      onDiceRattle: (energy) => {
+        soundEngine.diceRattle(energy);
+        if (shakeStartRef.current !== null) buzz(12);
+      },
+      onDiceImpact: ({ surface, strength }) => {
+        soundEngine.diceImpact(surface, strength);
+        if (strength > 0.2) buzz(Math.round(6 + strength * 24));
+      },
+      onTokenStep: ({ spaceId, isLast }) => {
+        soundEngine.tokenStep(isLast);
+        if (spaceId === 0 && gameStateRef.current?.lastMove?.passedGo) soundEngine.cash();
+      }
     });
     sceneRef.current = board;
     return () => {
@@ -158,29 +195,141 @@ function DesktopHostApp() {
     sceneRef.current?.setSelectedSpace(selectedSpaceId);
   }, [selectedSpaceId]);
 
-  // Sync gameState into 3D scene + Auto-Save in local mode
+  // Tell the camera how much of the window the bars cover. The dock grows and shrinks with the
+  // available actions, so allow for its tallest size rather than moving the view every turn.
+  const inGame = Boolean(gameState);
   useEffect(() => {
-    if (!gameState) return;
-    if (gameState.edition) {
-      applyBoardEdition(gameState.edition);
+    if (!inGame) return undefined;
+    let width = 0;
+    let tallestDock = 0;
+    const measure = () => {
+      if (!topBarRef.current || !dockRef.current) return;
+      if (window.innerWidth !== width) {
+        width = window.innerWidth;
+        tallestDock = 0;
+      }
+      tallestDock = Math.max(tallestDock, window.innerHeight - dockRef.current.getBoundingClientRect().top);
+      // On narrow windows the player cards run across the top instead of down the side
+      const cards = playerCardsRef.current?.getBoundingClientRect();
+      const top = cards && cards.width > window.innerWidth * 0.6 ? cards : topBarRef.current.getBoundingClientRect();
+      sceneRef.current?.setHudInsets(top.bottom, tallestDock);
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(topBarRef.current);
+    observer.observe(dockRef.current);
+    if (playerCardsRef.current) observer.observe(playerCardsRef.current);
+    window.addEventListener('resize', measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [inGame]);
+
+  /** Play one state out on the board: shake, throw, read the dice, walk. */
+  const performOnBoard = async (state, extra) => {
+    const scene = sceneRef.current;
+    if (!scene) return;
+    if (extra?.dice) {
+      await scene.throwDice(extra.throw || createThrowSpec(), extra.dice);
+      setDiceShown(extra.dice);
+      const [d1, d2] = extra.dice;
+      scene.announceRoll(d1 === d2 ? `${d1 + d2} — Doubles!` : String(d1 + d2));
+      await pause(READ_DICE_MS);
     }
-    if (sceneRef.current) {
-      sceneRef.current.syncState(gameState);
+    await scene.walkTokens(state);
+  };
+
+  /** Sounds for where a move ended up, played as it is revealed. */
+  const playArrival = (prev, next) => {
+    if (next.phase === 'gameover') {
+      if (prev?.phase !== 'gameover') soundEngine.win();
+      return;
     }
-    if (!onlineRoom) {
+    if (!prev) return;
+    const jailed = next.players.some((p) => p.inJail && !prev.players.find((q) => q.id === p.id)?.inJail);
+    if (jailed) {
+      soundEngine.jail();
+      buzz([0, 60, 60, 180]);
+    } else if (next.phase === 'card' && prev.phase !== 'card') {
+      soundEngine.card();
+    } else if (next.lastRentFlight && next.lastRentFlight.timestamp !== prev.lastRentFlight?.timestamp) {
+      soundEngine.cash();
+    }
+  };
+
+  const drainViews = async () => {
+    if (presentingRef.current) return;
+    presentingRef.current = true;
+    const run = presentRunRef.current;
+    let shown = null;
+    while (pendingViewsRef.current.length) {
+      const { state, extra, prev } = pendingViewsRef.current.shift();
+      if (state.edition) applyBoardEdition(state.edition);
+      if (extra?.dice || (sceneRef.current?.estimateWalkMs(state) ?? 0) > 0) {
+        setBusy(true);
+        await performOnBoard(state, extra);
+        if (run !== presentRunRef.current) return; // left the game meanwhile
+      }
+      if (sceneRef.current) {
+        // Your own deeds lie nearest you; on a shared screen that is the first person playing
+        const me = state.players.find((p) => p.id === onlineRoomRef.current?.myPlayerId);
+        sceneRef.current.viewerId = (me || state.players.find((p) => !p.isAI))?.id ?? null;
+        sceneRef.current.syncState(state);
+      }
+      playArrival(prev, state);
+      setGameState(state);
+      shown = state;
+    }
+    presentingRef.current = false;
+    setBusy(false);
+    if (shown) setDiceShown(shown.dice);
+    // Phones may act a moment before this screen finishes; those taps were held, not dropped
+    while (phoneQueueRef.current.length && !presentingRef.current) {
+      const { playerId, action, payload } = phoneQueueRef.current.shift();
+      handlePhoneAction(playerId, action, payload);
+    }
+  };
+
+  /** Make `next` the real game state now, and show it when the board has caught up. */
+  const applyState = (next, extra = null) => {
+    const prev = gameStateRef.current;
+    gameStateRef.current = next;
+    // Saved before the dice land, so reloading cannot undo a roll
+    if (!onlineRoomRef.current) {
       try {
-        if (gameState.phase === 'gameover') {
+        if (next.phase === 'gameover') {
           localStorage.removeItem(AUTOSAVE_KEY);
           setSavedMatch(null);
         } else {
-          localStorage.setItem(AUTOSAVE_KEY, JSON.stringify(gameState));
-          setSavedMatch(gameState);
+          localStorage.setItem(AUTOSAVE_KEY, JSON.stringify(next));
+          setSavedMatch(next);
         }
       } catch {
         // Ignore storage quota errors
       }
     }
-  }, [gameState, onlineRoom]);
+    pendingViewsRef.current.push({ state: next, extra, prev });
+    drainViews();
+  };
+
+  const resetBoard = () => {
+    presentRunRef.current += 1;
+    presentingRef.current = false;
+    pendingViewsRef.current = [];
+    phoneQueueRef.current = [];
+    shakeStartRef.current = null;
+    setShaking(false);
+    setBusy(false);
+    gameStateRef.current = null;
+    sceneRef.current?.resetTokens();
+  };
+
+  const startGame = (initial) => {
+    resetBoard();
+    applyBoardEdition(initial.edition || 'classic');
+    sceneRef.current?.refreshTileTextures();
+    applyState(initial);
+  };
 
   // Event Banner + Voice Announcer
   useEffect(() => {
@@ -234,23 +383,28 @@ function DesktopHostApp() {
     sceneRef.current?.setCameraMode(mode);
   };
 
-  // Broadcast state update if online
-  const commitState = useCallback(
-    (nextState, extra = null) => {
-      setGameState(nextState);
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN && onlineRoom) {
-        wsRef.current.send(
-          JSON.stringify({
-            type: 'sync_state',
-            roomCode: onlineRoom.code,
-            state: nextState,
-            extra
-          })
-        );
-      }
-    },
-    [onlineRoom]
-  );
+  // Apply a move here and send it to everyone else in the room
+  const commitState = (nextState, extra = null) => {
+    const room = onlineRoomRef.current;
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN && room) {
+      // Phones have no board, so tell them how long this screen will take to show the move
+      const walkMs = sceneRef.current?.estimateWalkMs(nextState) ?? 0;
+      const timing = { ...(extra?.timing || { rollMs: 0 }), walkMs };
+      wsRef.current.send(
+        JSON.stringify({ type: 'sync_state', roomCode: room.code, state: nextState, extra: { ...extra, timing } })
+      );
+    }
+    applyState(nextState, extra);
+  };
+
+  const appendChat = (text) => {
+    const st = gameStateRef.current;
+    if (!st) return;
+    applyState({
+      ...st,
+      log: [{ id: `${Date.now()}-${Math.random()}`, text, type: 'special' }, ...st.log].slice(0, 60)
+    });
+  };
 
   // Send Live 3D Speech Bubble Taunt / Chat
   const sendTaunt = (text) => {
@@ -274,17 +428,7 @@ function DesktopHostApp() {
       );
     }
 
-    setGameState((prev) =>
-      prev
-        ? {
-            ...prev,
-            log: [
-              { id: `${Date.now()}-chat`, text: `💬 ${sender.name}: "${clean}"`, type: 'special' },
-              ...prev.log
-            ].slice(0, 60)
-          }
-        : prev
-    );
+    appendChat(`💬 ${sender.name}: "${clean}"`);
     setChatText('');
     setShowTaunts(false);
   };
@@ -331,33 +475,13 @@ function DesktopHostApp() {
         } else if (msg.type === 'error') {
           setOnlineStatus(msg.message);
         } else if (msg.type === 'game_started') {
-          if (msg.state?.edition) applyBoardEdition(msg.state.edition);
-          setGameState(msg.state);
+          startGame(msg.state);
         } else if (msg.type === 'sync_state') {
-          if (msg.state?.edition) applyBoardEdition(msg.state.edition);
-          if (msg.extra?.dice) {
-            soundEngine.diceRoll();
-            sceneRef.current?.triggerDiceRoll(msg.extra.dice[0], msg.extra.dice[1]);
-          }
-          setGameState(msg.state);
+          applyState(msg.state, msg.extra);
         } else if (msg.type === 'chat_taunt') {
           soundEngine.taunt();
           sceneRef.current?.spawnSpeechBubble(msg.playerId, msg.text);
-          setGameState((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  log: [
-                    {
-                      id: `${Date.now()}-${Math.random()}`,
-                      text: `💬 ${msg.playerName}: "${msg.text}"`,
-                      type: 'special'
-                    },
-                    ...prev.log
-                  ].slice(0, 60)
-                }
-              : prev
-          );
+          appendChat(`💬 ${msg.playerName}: "${msg.text}"`);
         }
       };
     } catch {
@@ -365,90 +489,100 @@ function DesktopHostApp() {
     }
   };
 
-  // Authoritative Host PC handler for actions sent from Mobile Phone Controllers
-  const pushHostState = (nextState, extra = null) => {
-    gameStateRef.current = nextState;
-    setGameState(nextState);
-    const room = onlineRoomRef.current;
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN && room) {
-      wsRef.current.send(
-        JSON.stringify({ type: 'sync_state', roomCode: room.code, state: nextState, extra })
-      );
-    }
+  /**
+   * Roll for whoever's turn it is. `gesture` is how the dice were thrown (power, direction, hand
+   * position); it shapes the throw you see and never the numbers, which are always fair.
+   */
+  const rollFor = (gesture = {}) => {
+    const st = gameStateRef.current;
+    if (!st || st.phase !== 'roll' || presentingRef.current) return false;
+    const dice = [Math.floor(Math.random() * 6) + 1, Math.floor(Math.random() * 6) + 1];
+    const spec = createThrowSpec(gesture);
+    const plan = planThrow(spec, dice);
+    commitState(rollDiceAndMove(st, dice), {
+      dice,
+      throw: spec,
+      timing: {
+        shakeMs: MIN_SHAKE_MS,
+        rollMs: MIN_SHAKE_MS + plan.duration * 1000 + READ_DICE_MS,
+        impacts: plan.impacts.map(({ t, strength }) => ({
+          t: Number(t.toFixed(3)),
+          strength: Number(strength.toFixed(2))
+        }))
+      }
+    });
+    return true;
   };
 
+  // Authoritative Host PC handler for actions sent from Mobile Phone Controllers
   const handlePhoneAction = (playerId, action, payload = {}) => {
     const st = gameStateRef.current;
     if (!st || st.phase === 'gameover') return;
     const active = getCurrentPlayer(st);
 
-    if (action === 'roll' && st.phase === 'roll' && active?.id === playerId) {
-      const d1 = Math.floor(Math.random() * 6) + 1;
-      const d2 = Math.floor(Math.random() * 6) + 1;
-      soundEngine.diceRoll();
-      sceneRef.current?.triggerDiceRoll(d1, d2);
-      setTimeout(() => {
-        const latest = gameStateRef.current;
-        if (!latest || latest.phase !== 'roll') return;
-        const next = rollDiceAndMove(latest, [d1, d2]);
-        if (next.lastMove?.passedGo) soundEngine.cash();
-        else if (next.phase === 'card') soundEngine.card();
-        else soundEngine.hop();
-        if (next.phase === 'gameover') soundEngine.win();
-        pushHostState(next, { dice: [d1, d2] });
-      }, 650);
+    if (presentingRef.current) {
+      const queue = phoneQueueRef.current;
+      const last = queue[queue.length - 1];
+      const repeat = last?.playerId === playerId && last?.action === action;
+      if (action !== 'shake' && action !== 'shake_cancel' && !repeat) queue.push({ playerId, action, payload });
+      return;
+    }
+
+    if (action === 'shake' || action === 'shake_cancel') {
+      if (st.phase !== 'roll' || active?.id !== playerId) return;
+      if (action === 'shake') sceneRef.current?.startShake();
+      else sceneRef.current?.dropDice();
+      return;
+    }
+    if (action === 'roll') {
+      if (active?.id === playerId) rollFor({ power: Number(payload.power) });
       return;
     }
 
     if (action === 'buy' && active?.id === playerId && st.pendingPurchase !== null) {
       soundEngine.buy();
-      pushHostState(buyPendingProperty(st));
+      commitState(buyPendingProperty(st));
     } else if (action === 'start_auction' && active?.id === playerId && st.pendingPurchase !== null) {
-      soundEngine.card();
-      pushHostState(startAuction(st));
+      soundEngine.gavel();
+      commitState(startAuction(st));
     } else if (action === 'auction_bid' && st.phase === 'auction') {
       soundEngine.cash();
-      pushHostState(placeAuctionBid(st, playerId, Number(payload.amount)));
+      commitState(placeAuctionBid(st, playerId, Number(payload.amount)));
     } else if (action === 'auction_pass' && st.phase === 'auction') {
-      pushHostState(passAuction(st, playerId));
+      commitState(passAuction(st, playerId));
     } else if (action === 'resolve_card' && st.phase === 'card' && active?.id === playerId) {
-      const next = resolveActiveCard(st);
-      if (next.phase === 'gameover') soundEngine.win();
-      else soundEngine.cash();
-      pushHostState(next);
+      resolveCard();
     } else if (action === 'pay_bail' && active?.id === playerId) {
       soundEngine.cash();
-      pushHostState(payJailBail(st));
+      commitState(payJailBail(st));
     } else if (action === 'use_jail_card' && active?.id === playerId) {
       soundEngine.buy();
-      pushHostState(useJailCard(st));
+      commitState(useJailCard(st));
     } else if (action === 'build') {
       soundEngine.build();
-      pushHostState(buildHouseAction(st, playerId, payload.spaceId));
+      commitState(buildHouseAction(st, playerId, payload.spaceId));
     } else if (action === 'sell_house') {
       soundEngine.cash();
-      pushHostState(sellHouseAction(st, playerId, payload.spaceId));
+      commitState(sellHouseAction(st, playerId, payload.spaceId));
     } else if (action === 'mortgage') {
       soundEngine.cash();
-      pushHostState(toggleMortgageAction(st, playerId, payload.spaceId));
+      commitState(toggleMortgageAction(st, playerId, payload.spaceId));
     } else if (action === 'take_loan') {
       soundEngine.cash();
-      pushHostState(takeBankLoanAction(st, playerId));
+      commitState(takeBankLoanAction(st, playerId));
     } else if (action === 'repay_loan') {
       soundEngine.buy();
-      pushHostState(repayBankLoanAction(st, playerId));
+      commitState(repayBankLoanAction(st, playerId));
     } else if (action === 'trade_propose') {
       soundEngine.card();
-      pushHostState(setPendingTrade(st, payload));
+      commitState(setPendingTrade(st, payload));
     } else if (action === 'trade_accept' && st.pendingTrade?.toId === playerId) {
       soundEngine.buy();
-      pushHostState(executeTrade(st, st.pendingTrade));
+      commitState(executeTrade(st, st.pendingTrade));
     } else if (action === 'trade_decline' && st.pendingTrade?.toId === playerId) {
-      pushHostState(declinePendingTrade(st));
+      commitState(declinePendingTrade(st));
     } else if (action === 'end_turn' && active?.id === playerId && st.phase === 'decision' && st.pendingPurchase === null) {
-      const next = endTurn(st);
-      if (next.phase === 'gameover') soundEngine.win();
-      pushHostState(next);
+      commitState(endTurn(st));
     }
   };
 
@@ -477,9 +611,6 @@ function DesktopHostApp() {
       });
     }
     const initial = createInitialGameState(configs, options);
-    sceneRef.current?.refreshTileTextures();
-    gameStateRef.current = initial;
-    setGameState(initial);
     wsRef.current.send(
       JSON.stringify({ type: 'start_game', roomCode: onlineRoom.code, state: initial })
     );
@@ -512,9 +643,8 @@ function DesktopHostApp() {
 
   const handleStartLocal = (playerConfigs, options) => {
     setOnlineRoom(null);
-    const initial = createInitialGameState(playerConfigs, options);
-    sceneRef.current?.refreshTileTextures();
-    setGameState(initial);
+    onlineRoomRef.current = null;
+    startGame(createInitialGameState(playerConfigs, options));
     setSelectedSpaceId(null);
     soundEngine.buy();
   };
@@ -522,9 +652,9 @@ function DesktopHostApp() {
   const handleResumeSaved = () => {
     if (!savedMatch) return;
     setOnlineRoom(null);
-    applyBoardEdition(savedMatch.edition || 'classic');
-    sceneRef.current?.refreshTileTextures();
-    setGameState(savedMatch);
+    onlineRoomRef.current = null;
+    setSelectedSpaceId(null);
+    startGame(savedMatch);
     soundEngine.buy();
   };
 
@@ -576,8 +706,7 @@ function DesktopHostApp() {
       setShowQRModal(false);
       setShowExitConfirm(false);
       setEventBanner(null);
-      setRollingLock(false);
-      gameStateRef.current = null;
+      resetBoard();
       setGameState(null);
     },
     []
@@ -589,107 +718,131 @@ function DesktopHostApp() {
     currentPlayer &&
     !currentPlayer.isAI &&
     (!onlineRoom || onlineRoom.myPlayerId === currentPlayer.id);
+  const canAct = Boolean(isMyTurn && !busy);
+  const canRoll = canAct && gameState.phase === 'roll' && !gameState.pendingTrade;
 
   // Actions
-  const handleRollDice = useCallback(() => {
-    if (!gameState || gameState.phase !== 'roll' || rollingLock) return;
-    setRollingLock(true);
+  const beginShake = () => {
+    if (!canRoll || shakeStartRef.current !== null) return;
+    setSelectedSpaceId(null);
+    shakeStartRef.current = performance.now();
+    setShaking(true);
+    sceneRef.current?.startShake();
+  };
 
-    const d1 = Math.floor(Math.random() * 6) + 1;
-    const d2 = Math.floor(Math.random() * 6) + 1;
-    soundEngine.diceRoll();
-    sceneRef.current?.triggerDiceRoll(d1, d2);
+  /** Let go of the dice. `gesture` is null when the grab was interrupted rather than thrown. */
+  const releaseDice = (gesture = {}) => {
+    if (shakeStartRef.current === null) return;
+    const held = performance.now() - shakeStartRef.current;
+    shakeStartRef.current = null;
+    setShaking(false);
+    if (!gesture) {
+      sceneRef.current?.dropDice();
+      return;
+    }
+    const power = 0.25 + Math.min(1, held / FULL_SHAKE_MS) * 0.6;
+    if (!rollFor({ power, ...sceneRef.current?.getHand(), ...gesture })) sceneRef.current?.dropDice();
+  };
 
-    setTimeout(() => {
-      const next = rollDiceAndMove(gameState, [d1, d2]);
-      if (next.lastMove?.passedGo) soundEngine.cash();
-      else if (
-        next.players[next.currentPlayerIndex]?.inJail &&
-        !gameState.players[gameState.currentPlayerIndex]?.inJail
-      ) {
-        soundEngine.jail();
-      } else {
-        soundEngine.hop();
-      }
-      if (next.phase === 'card') soundEngine.card();
-      if (next.phase === 'gameover') soundEngine.win();
+  diceControlsRef.current = { begin: beginShake, release: releaseDice };
 
-      commitState(next, { dice: [d1, d2] });
-      setRollingLock(false);
-    }, 680);
-  }, [gameState, rollingLock, commitState]);
+  useEffect(() => {
+    if (sceneRef.current) sceneRef.current.diceGrabbable = canRoll;
+  }, [canRoll]);
+
+  // The Roll button can be released anywhere on the page
+  useEffect(() => {
+    if (!shaking) return undefined;
+    const drop = () => diceControlsRef.current.release(null);
+    const up = () => {
+      if (!sceneRef.current?.diceDrag) diceControlsRef.current.release();
+    };
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', drop);
+    window.addEventListener('blur', drop);
+    return () => {
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', drop);
+      window.removeEventListener('blur', drop);
+    };
+  }, [shaking]);
 
   const handleBuy = () => {
     soundEngine.buy();
-    commitState(buyPendingProperty(gameState));
+    commitState(buyPendingProperty(gameStateRef.current));
   };
 
   const handleStartAuction = () => {
-    soundEngine.card();
-    commitState(startAuction(gameState));
+    soundEngine.gavel();
+    commitState(startAuction(gameStateRef.current));
   };
 
   const handleAuctionBid = (playerId, amount) => {
     soundEngine.cash();
-    commitState(placeAuctionBid(gameState, playerId, amount));
+    commitState(placeAuctionBid(gameStateRef.current, playerId, amount));
   };
 
   const handleAuctionPass = (playerId) => {
-    commitState(passAuction(gameState, playerId));
+    commitState(passAuction(gameStateRef.current, playerId));
   };
 
-  const handleResolveCard = () => {
-    const next = resolveActiveCard(gameState);
-    if (next.phase === 'gameover') soundEngine.win();
-    else soundEngine.cash();
+  function resolveCard() {
+    const st = gameStateRef.current;
+    if (!st?.activeCard) return;
+    const cashNow = (state) => state.players.map((p) => p.cash).join();
+    const next = resolveActiveCard(st);
+    // Money changes hands now; moves and Jail make their own noise when the token gets there
+    if (!next.lastMove || next.lastMove.timestamp === st.lastMove?.timestamp) {
+      if (cashNow(next) !== cashNow(st)) soundEngine.cash();
+    }
     commitState(next);
-  };
+  }
 
   const handlePayBail = () => {
     soundEngine.cash();
-    commitState(payJailBail(gameState));
+    commitState(payJailBail(gameStateRef.current));
   };
 
   const handleUseJailCard = () => {
     soundEngine.buy();
-    commitState(useJailCard(gameState));
+    commitState(useJailCard(gameStateRef.current));
   };
 
   const activeActorId = onlineRoom ? onlineRoom.myPlayerId : currentPlayer?.id;
 
   const handleBuild = (spaceId) => {
     soundEngine.build();
-    commitState(buildHouseAction(gameState, activeActorId, spaceId));
+    commitState(buildHouseAction(gameStateRef.current, activeActorId, spaceId));
   };
 
   const handleSellHouse = (spaceId) => {
     soundEngine.cash();
-    commitState(sellHouseAction(gameState, activeActorId, spaceId));
+    commitState(sellHouseAction(gameStateRef.current, activeActorId, spaceId));
   };
 
   const handleToggleMortgage = (spaceId) => {
     soundEngine.cash();
-    commitState(toggleMortgageAction(gameState, activeActorId, spaceId));
+    commitState(toggleMortgageAction(gameStateRef.current, activeActorId, spaceId));
   };
 
   const handleTakeLoan = (playerId) => {
     soundEngine.cash();
-    commitState(takeBankLoanAction(gameState, playerId));
+    commitState(takeBankLoanAction(gameStateRef.current, playerId));
   };
 
   const handleRepayLoan = (playerId) => {
     soundEngine.buy();
-    commitState(repayBankLoanAction(gameState, playerId));
+    commitState(repayBankLoanAction(gameStateRef.current, playerId));
   };
 
   const handleTrade = (trade) => {
     soundEngine.buy();
-    commitState(executeTrade(gameState, trade));
+    commitState(executeTrade(gameStateRef.current, trade));
   };
 
   const handleProposeHumanTrade = (trade) => {
     soundEngine.card();
-    commitState(setPendingTrade(gameState, trade));
+    commitState(setPendingTrade(gameStateRef.current, trade));
   };
 
   const handleCounterOffer = () => {
@@ -706,40 +859,57 @@ function DesktopHostApp() {
       requestImmunity: pt.offerImmunity || 0,
       message: 'Counter-offer!'
     };
-    commitState({ ...gameState, pendingTrade: null });
+    commitState({ ...gameStateRef.current, pendingTrade: null });
     setTradeDraft(reversed);
     setShowTrade(true);
   };
 
-  const handleEndTurn = useCallback(() => {
-    if (!gameState || gameState.phase !== 'decision' || gameState.pendingPurchase !== null) return;
-    const next = endTurn(gameState);
-    if (next.phase === 'gameover') soundEngine.win();
-    commitState(next);
-  }, [gameState, commitState]);
+  const handleEndTurn = () => {
+    const st = gameStateRef.current;
+    if (!st || presentingRef.current || st.phase !== 'decision' || st.pendingPurchase !== null) return;
+    commitState(endTurn(st));
+  };
 
-  // Keyboard shortcut: Space to Roll or End Turn
-  useEffect(() => {
-    const onKey = (e) => {
-      if (e.code === 'Escape' && showExitConfirm) {
-        setShowExitConfirm(false);
-        return;
+  // Keyboard shortcut: hold Space to shake, let go to throw; tap Space to end the turn
+  const onKeyRef = useRef(null);
+  onKeyRef.current = (e) => {
+    if (e.type === 'keyup') {
+      if (e.code === 'Space' && shakeStartRef.current !== null && !sceneRef.current?.diceDrag) {
+        e.preventDefault();
+        releaseDice();
       }
-      if (e.code !== 'Space' || showProperties || showTrade || showStats || showTaunts || showExitConfirm) return;
-      if (document.activeElement?.tagName === 'INPUT') return;
-      if (!isMyTurn || !gameState || gameState.pendingTrade) return;
-      e.preventDefault();
-      if (gameState.phase === 'roll') handleRollDice();
-      else if (gameState.phase === 'decision' && gameState.pendingPurchase === null) handleEndTurn();
-    };
+      return;
+    }
+    if (e.code === 'Escape' && showExitConfirm) {
+      setShowExitConfirm(false);
+      return;
+    }
+    if (e.code === 'Escape' && selectedSpaceId !== null) {
+      setSelectedSpaceId(null);
+      return;
+    }
+    if (e.code !== 'Space' || showProperties || showTrade || showStats || showTaunts || showExitConfirm) return;
+    if (document.activeElement?.tagName === 'INPUT') return;
+    if (!isMyTurn || !gameState || gameState.pendingTrade) return;
+    e.preventDefault();
+    if (e.repeat || !canAct) return;
+    if (gameState.phase === 'roll') beginShake();
+    else if (gameState.phase === 'decision' && gameState.pendingPurchase === null) handleEndTurn();
+  };
+  useEffect(() => {
+    const onKey = (e) => onKeyRef.current(e);
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [isMyTurn, gameState, showProperties, showTrade, showStats, showTaunts, showExitConfirm, handleRollDice, handleEndTurn]);
+    window.addEventListener('keyup', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keyup', onKey);
+    };
+  }, []);
 
   // Smart Strategic AI Turn Automation
   useEffect(() => {
     if (!gameState || gameState.phase === 'gameover') return;
-    if (gameState.pendingTrade) return;
+    if (gameState.pendingTrade || busy) return;
 
     // 1. AI in Auction
     if (gameState.phase === 'auction' && gameState.auction) {
@@ -764,7 +934,7 @@ function DesktopHostApp() {
     const active = getCurrentPlayer(gameState);
     if (!active?.isAI) return;
 
-    if (gameState.phase === 'roll' && !rollingLock) {
+    if (gameState.phase === 'roll') {
       const timer = setTimeout(() => {
         if (active.inJail) {
           const jailMove = decideJailAction(gameState, active);
@@ -782,16 +952,16 @@ function DesktopHostApp() {
             commitState(next);
             return;
           }
-          setGameState((prev) => (prev ? { ...prev, aiThought: `${active.name}: ${jailMove.reason}` } : prev));
+          gameStateRef.current = { ...gameState, aiThought: `${active.name}: ${jailMove.reason}` };
         }
-        handleRollDice();
+        rollFor();
       }, 850);
       return () => clearTimeout(timer);
     }
 
     if (gameState.phase === 'card') {
       const timer = setTimeout(() => {
-        handleResolveCard();
+        resolveCard();
       }, 1200);
       return () => clearTimeout(timer);
     }
@@ -847,10 +1017,11 @@ function DesktopHostApp() {
       }, 950);
       return () => clearTimeout(timer);
     }
-  }, [gameState, rollingLock, handleRollDice, commitState]);
+    // Handlers read refs, so only a newly shown state or the board coming to rest matters here
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [gameState, busy]);
 
   const inspectedSpace = selectedSpaceId !== null ? BOARD_SPACES[selectedSpaceId] : null;
-  const inspectedProp = inspectedSpace && gameState ? gameState.properties[inspectedSpace.id] : null;
   const pendingSpace =
     gameState && gameState.pendingPurchase !== null ? BOARD_SPACES[gameState.pendingPurchase] : null;
 
@@ -895,7 +1066,7 @@ function DesktopHostApp() {
       {gameState && (
         <div className="hud-layer">
           {/* Top Navigation Bar */}
-          <div className="glass-panel top-bar hud-interactive">
+          <div ref={topBarRef} className="glass-panel top-bar hud-interactive">
             <div className="brand">
               <span className="brand-badge font-display">MONOPOLU 3D</span>
               <span className="pill">
@@ -982,7 +1153,7 @@ function DesktopHostApp() {
           {/* Middle Columns */}
           <div className="middle-row">
             {/* Left: Players List */}
-            <div className="left-col">
+            <div ref={playerCardsRef} className="left-col">
               {gameState.players.map((p, idx) => {
                 const isActive = idx === gameState.currentPlayerIndex;
                 const netWorth = getPlayerNetWorth(gameState, p.id);
@@ -1066,11 +1237,11 @@ function DesktopHostApp() {
 
             {/* Right: Tile Inspector & Activity Log */}
             <div className="right-col">
-              {inspectedSpace && (
+              {inspectedSpace && !isOwnable(inspectedSpace) && (
                 <div className="glass-panel inspector-card hud-interactive">
                   <div
                     className="deed-banner"
-                    style={{ background: COLOR_GROUPS[inspectedSpace.group]?.hex || '#334155' }}
+                    style={{ background: '#334155' }}
                   >
                     <span>{inspectedSpace.name}</span>
                     <button
@@ -1081,66 +1252,16 @@ function DesktopHostApp() {
                     </button>
                   </div>
 
-                  {isOwnable(inspectedSpace) ? (
-                    <>
-                      <div style={{ fontSize: 12, display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
-                        <span style={{ color: 'var(--muted)' }}>Price: ${inspectedSpace.price}</span>
-                        <span>
-                          Owner:{' '}
-                          <strong>
-                            {inspectedProp?.ownerId
-                              ? gameState.players.find((p) => p.id === inspectedProp.ownerId)?.name
-                              : 'Unowned'}
-                          </strong>
-                        </span>
-                      </div>
-
-                      {inspectedSpace.type === 'property' && (
-                        <div className="rent-grid">
-                          <span>Base Rent</span>
-                          <strong>${inspectedSpace.rent[0]}</strong>
-                          <span>With Monopoly (2x)</span>
-                          <strong>${inspectedSpace.rent[0] * 2}</strong>
-                          <span>1 / 2 / 3 / 4 Houses</span>
-                          <strong>
-                            ${inspectedSpace.rent[1]} / ${inspectedSpace.rent[2]} / ${inspectedSpace.rent[3]} / $
-                            {inspectedSpace.rent[4]}
-                          </strong>
-                          <span>Hotel Rent</span>
-                          <strong style={{ color: 'var(--gold)' }}>${inspectedSpace.rent[5]}</strong>
-                          <span>House / Hotel Cost</span>
-                          <strong>${inspectedSpace.houseCost}</strong>
-                        </div>
-                      )}
-
-                      {inspectedSpace.type === 'railroad' && (
-                        <div className="rent-grid">
-                          <span>1 / 2 / 3 / 4 Railroads</span>
-                          <strong>$25 / $50 / $100 / $200</strong>
-                        </div>
-                      )}
-
-                      {inspectedSpace.type === 'utility' && (
-                        <div className="rent-grid">
-                          <span>1 Utility</span>
-                          <strong>4 × Dice Roll</strong>
-                          <span>Both Utilities</span>
-                          <strong>10 × Dice Roll</strong>
-                        </div>
-                      )}
-                    </>
-                  ) : (
-                    <p style={{ fontSize: 12, color: 'var(--muted)' }}>
-                      {inspectedSpace.type === 'go' && 'Pass or land on GO to collect $200.'}
-                      {inspectedSpace.type === 'jail' && 'Just Visiting, or pay $50 / roll doubles to escape.'}
-                      {inspectedSpace.type === 'parking' &&
-                        `Free Parking${gameState.freeParkingJackpot ? ` — Jackpot currently $${gameState.freeParkingPool}!` : '.'}`}
-                      {inspectedSpace.type === 'gotojail' && 'Go directly to Jail! Do not pass GO.'}
-                      {inspectedSpace.type === 'tax' && `Pay $${inspectedSpace.amount} tax.`}
-                      {(inspectedSpace.type === 'chance' || inspectedSpace.type === 'chest') &&
-                        'Draw a special card when landing here.'}
-                    </p>
-                  )}
+                  <p style={{ fontSize: 12, color: 'var(--muted)' }}>
+                    {inspectedSpace.type === 'go' && 'Pass or land on GO to collect $200.'}
+                    {inspectedSpace.type === 'jail' && 'Just Visiting, or pay $50 / roll doubles to escape.'}
+                    {inspectedSpace.type === 'parking' &&
+                      `Free Parking${gameState.freeParkingJackpot ? ` — Jackpot currently $${gameState.freeParkingPool}!` : '.'}`}
+                    {inspectedSpace.type === 'gotojail' && 'Go directly to Jail! Do not pass GO.'}
+                    {inspectedSpace.type === 'tax' && `Pay $${inspectedSpace.amount} tax.`}
+                    {(inspectedSpace.type === 'chance' || inspectedSpace.type === 'chest') &&
+                      'Draw a special card when landing here.'}
+                  </p>
                 </div>
               )}
 
@@ -1193,10 +1314,10 @@ function DesktopHostApp() {
               </div>
             )}
 
-            <div className="glass-panel bottom-dock">
+            <div ref={dockRef} className="glass-panel bottom-dock">
               <div className="dice-readout">
-                <span className="die-chip">{gameState.dice[0]}</span>
-                <span className="die-chip">{gameState.dice[1]}</span>
+                <span className="die-chip">{shaking || busy ? diceShown[0] : gameState.dice[0]}</span>
+                <span className="die-chip">{shaking || busy ? diceShown[1] : gameState.dice[1]}</span>
                 {gameState.speedDie && (
                   <span
                     className="die-chip"
@@ -1213,7 +1334,7 @@ function DesktopHostApp() {
                   </span>
                 )}
                 <span style={{ fontSize: 12, color: 'var(--muted)', marginLeft: 4 }}>
-                  {currentPlayer.emoji} <strong style={{ color: '#fff' }}>{currentPlayer.name}</strong>
+                  {currentPlayer.emoji} <strong style={{ color: 'var(--ink)' }}>{currentPlayer.name}</strong>
                 </span>
               </div>
 
@@ -1225,13 +1346,13 @@ function DesktopHostApp() {
                         <>
                           <button
                             className="btn btn-red"
-                            disabled={currentPlayer.cash < 50}
+                            disabled={busy || currentPlayer.cash < 50}
                             onClick={handlePayBail}
                           >
                             <ShieldAlert size={15} /> Pay $50 Bail
                           </button>
                           {currentPlayer.jailCards > 0 && (
-                            <button className="btn btn-green" onClick={handleUseJailCard}>
+                            <button className="btn btn-green" disabled={busy} onClick={handleUseJailCard}>
                               Use Jail Free Card
                             </button>
                           )}
@@ -1239,10 +1360,20 @@ function DesktopHostApp() {
                       )}
                       <button
                         className="btn btn-gold"
-                        disabled={rollingLock}
-                        onClick={handleRollDice}
+                        style={{ touchAction: 'none', userSelect: 'none' }}
+                        disabled={busy}
+                        title="Hold to shake, let go to throw. You can also grab the dice on the board."
+                        onPointerDown={(e) => {
+                          if (e.button === 0) beginShake();
+                        }}
+                        onContextMenu={(e) => e.preventDefault()}
+                        onClick={(e) => {
+                          // Keyboard and assistive-tech activation has no pointer to hold
+                          if (e.detail === 0 && shakeStartRef.current === null) rollFor();
+                        }}
                       >
-                        <Dices size={17} /> {rollingLock ? 'Rolling...' : 'Roll Dice'}
+                        <Dices size={17} />{' '}
+                        {busy ? 'Rolling...' : shaking ? 'Let go to throw!' : 'Hold to Shake'}
                       </button>
                     </>
                   )}
@@ -1251,22 +1382,23 @@ function DesktopHostApp() {
                     <>
                       <button
                         className="btn btn-green"
-                        disabled={currentPlayer.cash < pendingSpace.price}
+                        disabled={busy || currentPlayer.cash < pendingSpace.price}
                         onClick={handleBuy}
                       >
                         Buy {pendingSpace.name} (${pendingSpace.price})
                       </button>
-                      <button className="btn btn-red" onClick={handleStartAuction}>
+                      <button className="btn btn-red" disabled={busy} onClick={handleStartAuction}>
                         <Gavel size={15} /> Auction
                       </button>
                     </>
                   )}
 
-                  <button className="btn" onClick={() => setShowProperties(true)}>
+                  <button className="btn" disabled={busy} onClick={() => setShowProperties(true)}>
                     <Home size={15} /> Portfolio
                   </button>
                   <button
                     className="btn"
+                    disabled={busy}
                     onClick={() => {
                       setTradeDraft(null);
                       setShowTrade(true);
@@ -1276,7 +1408,7 @@ function DesktopHostApp() {
                   </button>
 
                   {gameState.phase === 'decision' && !pendingSpace && (
-                    <button className="btn btn-gold" onClick={handleEndTurn}>
+                    <button className="btn btn-gold" disabled={busy} onClick={handleEndTurn}>
                       <CheckCircle2 size={16} /> {gameState.canRollAgain ? 'Roll Again (Doubles!)' : 'End Turn'}
                     </button>
                   )}
@@ -1299,6 +1431,22 @@ function DesktopHostApp() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* Title deed picked up from the table */}
+      {gameState && inspectedSpace && isOwnable(inspectedSpace) && (
+        <DeedCard
+          key={inspectedSpace.id}
+          space={inspectedSpace}
+          state={gameState}
+          origin={sceneRef.current?.spaceScreenPoint(inspectedSpace.id)}
+          actorId={activeActorId}
+          canManage={canAct && !gameState.pendingTrade}
+          onBuild={handleBuild}
+          onSell={handleSellHouse}
+          onToggleMortgage={handleToggleMortgage}
+          onClose={() => setSelectedSpaceId(null)}
+        />
       )}
 
       {/* Chance / Community Chest Card Modal */}
@@ -1328,7 +1476,7 @@ function DesktopHostApp() {
               {gameState.activeCard.card.text}
             </p>
             {isMyTurn ? (
-              <button className="btn btn-gold" style={{ width: '100%' }} onClick={handleResolveCard}>
+              <button className="btn btn-gold" style={{ width: '100%' }} onClick={resolveCard}>
                 Apply Card
               </button>
             ) : (
@@ -1452,7 +1600,7 @@ function DesktopHostApp() {
                   style={{ flex: 1 }}
                   onClick={() => {
                     soundEngine.buy();
-                    commitState(executeTrade(gameState, gameState.pendingTrade));
+                    commitState(executeTrade(gameStateRef.current, gameState.pendingTrade));
                   }}
                 >
                   Accept
@@ -1463,7 +1611,7 @@ function DesktopHostApp() {
                 <button
                   className="btn btn-red"
                   style={{ flex: 1 }}
-                  onClick={() => commitState(declinePendingTrade(gameState))}
+                  onClick={() => commitState(declinePendingTrade(gameStateRef.current))}
                 >
                   Decline
                 </button>
@@ -1473,7 +1621,7 @@ function DesktopHostApp() {
                 <p style={{ fontSize: 13, color: 'var(--gold)', marginBottom: 10 }}>
                   Waiting for {gameState.players.find((p) => p.id === gameState.pendingTrade.toId)?.name} to respond...
                 </p>
-                <button className="btn btn-sm" onClick={() => commitState(declinePendingTrade(gameState))}>
+                <button className="btn btn-sm" onClick={() => commitState(declinePendingTrade(gameStateRef.current))}>
                   Cancel Offer
                 </button>
               </div>

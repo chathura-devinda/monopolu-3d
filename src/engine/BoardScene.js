@@ -3,6 +3,8 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { BOARD_SPACES, COLOR_GROUPS } from '../game/boardData';
+import { DeedTable } from './deedCards';
+import { DIE_REST_Y, DIE_SIZE, planThrow } from './diceThrow';
 
 const CORNER = 1.68;
 const TILE_W = 1.0;
@@ -11,17 +13,43 @@ const INNER = 9 * TILE_W; // 9.0
 const HALF = INNER / 2 + CORNER / 2; // 5.34
 const BOARD_TOTAL = INNER + CORNER * 2; // 12.36
 
-// Exact Euler rotations so face value 1..6 points to +Y (top)
-// BoxGeometry material order: [+X (right), -X (left), +Y (top), -Y (bottom), +Z (front), -Z (back)]
-// We assign faces: +X=3, -X=4, +Y=1, -Y=6, +Z=2, -Z=5
-const DIE_FACE_ROTATIONS = {
-  1: new THREE.Euler(0, 0, 0),
-  2: new THREE.Euler(-Math.PI / 2, 0, 0),
-  3: new THREE.Euler(0, 0, Math.PI / 2),
-  4: new THREE.Euler(0, 0, -Math.PI / 2),
-  5: new THREE.Euler(Math.PI / 2, 0, 0),
-  6: new THREE.Euler(Math.PI, 0, 0)
-};
+// Dice are gathered and shaken in the player's hand before they are thrown
+const HAND_HOME = new THREE.Vector3(0, 2.6, 3.1);
+const SHAKE_TIMEOUT_MS = 9000;
+export const MIN_SHAKE_MS = 480;
+const MAX_HOP_S = 0.21;
+const MAX_WALK_S = 2.5;
+const OVERVIEW_POS = new THREE.Vector3(0, 15.2, 14.4);
+
+/** Tall, narrow screens get a wider lens so the sides of the board stay in view. */
+function lensFor(aspect) {
+  const vertical = 2 * THREE.MathUtils.radToDeg(Math.atan(0.3 / aspect));
+  return THREE.MathUtils.clamp(vertical, 40, 62);
+}
+
+/** Spaces a token passes through to show `state.lastMove` (or a plain relocation). */
+function buildTokenPath(from, player, lastMove) {
+  const to = player.position;
+  if (from === to) return [];
+  const mine = lastMove?.playerId === player.id ? lastMove : null;
+  if (!mine) return [to];
+
+  const walk = (a, b, dir) => {
+    const path = [];
+    for (let at = a; at !== b; ) {
+      at = (at + dir + 40) % 40;
+      path.push(at);
+    }
+    return path;
+  };
+  if (mine.teleport) {
+    // Reach the square that sent them to Jail first, then get carried there
+    return mine.from !== from && mine.from !== to ? [...walk(from, mine.from, 1), to] : [to];
+  }
+  return walk(from, to, mine.steps < 0 ? -1 : 1);
+}
+
+const hopSeconds = (hops) => Math.min(MAX_HOP_S, MAX_WALK_S / Math.max(1, hops));
 
 export function getSpaceLayout(id) {
   if (id === 0) return { x: HALF, z: HALF, rotY: 0, isCorner: true, width: CORNER, depth: CORNER };
@@ -640,15 +668,15 @@ function createFloatingTextTexture(text, colorHex) {
   ctx.fillStyle = 'rgba(24, 24, 27, 0.9)';
   ctx.strokeStyle = colorHex || '#10b981';
   ctx.lineWidth = 5;
-  const pad = 28;
   const h = 74;
   const y = 19;
+  ctx.font = '800 34px Inter, sans-serif';
+  const w = Math.min(456, Math.max(96, ctx.measureText(text.slice(0, 26)).width + 64));
   ctx.beginPath();
-  ctx.roundRect(pad, y, 512 - pad * 2, h, 36);
+  ctx.roundRect(256 - w / 2, y, w, h, 36);
   ctx.fill();
   ctx.stroke();
 
-  ctx.font = '800 34px Inter, sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillStyle = '#ffffff';
@@ -660,9 +688,14 @@ function createFloatingTextTexture(text, colorHex) {
 }
 
 export class BoardScene {
-  constructor(container, { onTileSelect } = {}) {
+  constructor(container, { onTileSelect, onDiceGrab, onDiceRelease, onDiceImpact, onDiceRattle, onTokenStep } = {}) {
     this.container = container;
     this.onTileSelect = onTileSelect;
+    this.onDiceGrab = onDiceGrab;
+    this.onDiceRelease = onDiceRelease;
+    this.onDiceImpact = onDiceImpact;
+    this.onDiceRattle = onDiceRattle;
+    this.onTokenStep = onTokenStep;
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x13221c);
@@ -671,7 +704,7 @@ export class BoardScene {
     const w = container.clientWidth || window.innerWidth;
     const h = container.clientHeight || window.innerHeight;
 
-    this.camera = new THREE.PerspectiveCamera(40, w / h, 0.1, 120);
+    this.camera = new THREE.PerspectiveCamera(lensFor(w / h), w / h, 0.1, 120);
     this.camera.position.set(0, 15.2, 14.4);
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
@@ -696,8 +729,12 @@ export class BoardScene {
     this.controls.dampingFactor = 0.06;
     this.controls.maxPolarAngle = Math.PI / 2.22;
     this.controls.minDistance = 6.5;
-    this.controls.maxDistance = 27;
+    this.controls.maxDistance = 34;
     this.controls.target.set(0, 0, 0);
+    // Once someone frames their own view, stop moving it for them
+    this.controls.addEventListener('start', () => {
+      if (!this.pressing) this.takeCamera(); // wheel zoom; a press only counts once it becomes a drag
+    });
 
     this.tileMeshes = [];
     this.hoveredSpaceId = null;
@@ -716,8 +753,11 @@ export class BoardScene {
     this.floatingTexts = [];
     this.cashBills = [];
     this.diceMeshes = [];
-    this.diceAnim = null;
-    this.lastBounceBurst = false;
+    this.diceShake = null;
+    this.diceFlight = null;
+    this.diceGrabbable = false;
+    this.diceDrag = null;
+    this.walk = null;
     this.lastGoTimestamp = null;
     this.lastRentTimestamp = null;
     this.renderedEdition = 'classic';
@@ -734,11 +774,18 @@ export class BoardScene {
     this.cameraMode = 'overview';
     this.cameraGoalPos = null;
     this.cameraGoalTarget = null;
+    this.userMovedCamera = false;
+    this.reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
     this.activePlayerId = null;
+    this.viewerId = null; // whose deeds lie nearest the camera
+    this.hudInsets = { top: 0, bottom: 0 };
+    this.freshBoard = true;
+    this.deeds = new DeedTable(this.scene);
 
     this.raycaster = new THREE.Raycaster();
     this.pointer = new THREE.Vector2();
     this.pointerDownPos = { x: 0, y: 0 };
+    this.pressing = false;
 
     this.setupLights();
     this.buildEnvironment();
@@ -749,11 +796,13 @@ export class BoardScene {
     this.boundResize = this.onResize.bind(this);
     this.boundPointerDown = this.onPointerDown.bind(this);
     this.boundPointerUp = this.onPointerUp.bind(this);
+    this.boundPointerCancel = this.onPointerCancel.bind(this);
     this.boundPointerMove = this.onPointerMove.bind(this);
 
     window.addEventListener('resize', this.boundResize);
-    this.renderer.domElement.addEventListener('pointerdown', this.boundPointerDown);
+    this.renderer.domElement.addEventListener('pointerdown', this.boundPointerDown, { capture: true });
     this.renderer.domElement.addEventListener('pointerup', this.boundPointerUp);
+    this.renderer.domElement.addEventListener('pointercancel', this.boundPointerCancel);
     this.renderer.domElement.addEventListener('pointermove', this.boundPointerMove);
 
     this.clock = new THREE.Clock();
@@ -1074,6 +1123,7 @@ export class BoardScene {
 
   setSelectedSpace(spaceId) {
     this.selectedSpaceId = spaceId;
+    this.deeds.hold(spaceId ?? null, this.reducedMotion);
     if (spaceId === null || spaceId === undefined) {
       if (this.selectionOutline) this.selectionOutline.visible = false;
       return;
@@ -1269,6 +1319,7 @@ export class BoardScene {
       topMat.map = createTileTexture(space);
       topMat.needsUpdate = true;
     });
+    this.deeds.reprint();
   }
 
   spawnSpeechBubble(playerId, text) {
@@ -1325,14 +1376,12 @@ export class BoardScene {
   }
 
   triggerCinematicFocus(x, z) {
-    if (!this.cinematicEnabled || this.cameraMode !== 'overview') return;
+    if (!this.canDirectCamera()) return;
     if (this.cinematicReturnTimer) clearTimeout(this.cinematicReturnTimer);
     this.cameraGoalPos = new THREE.Vector3(x * 0.65, 8.2, z * 0.65 + 6.2);
     this.cameraGoalTarget = new THREE.Vector3(x, 0.3, z);
     this.cinematicReturnTimer = setTimeout(() => {
-      if (!this.disposed && this.cameraMode === 'overview') {
-        this.setCameraMode('overview');
-      }
+      if (!this.disposed && this.canDirectCamera()) this.setCameraMode('overview');
     }, 1800);
   }
 
@@ -1349,10 +1398,10 @@ export class BoardScene {
         })
     );
 
-    const roundedGeo = new RoundedBoxGeometry(0.7, 0.7, 0.7, 4, 0.11);
+    const roundedGeo = new RoundedBoxGeometry(DIE_SIZE, DIE_SIZE, DIE_SIZE, 4, 0.11);
     for (let i = 0; i < 2; i++) {
       const die = new THREE.Mesh(roundedGeo, materials);
-      die.position.set(i === 0 ? -0.62 : 0.62, 0.42, 0);
+      die.position.set(i === 0 ? -0.62 : 0.62, DIE_REST_Y, 0);
       die.castShadow = true;
       die.receiveShadow = true;
       this.scene.add(die);
@@ -1360,27 +1409,142 @@ export class BoardScene {
     }
   }
 
-  triggerDiceRoll(d1, d2) {
-    const targets = [d1, d2];
-    this.lastBounceBurst = false;
-    this.diceAnim = {
-      elapsed: 0,
-      duration: 0.98,
-      targets: targets.map((val, i) => {
-        const endEuler = DIE_FACE_ROTATIONS[val] || new THREE.Euler(0, 0, 0);
-        const endYRot = (Math.random() - 0.5) * 0.9;
-        return {
-          startPos: new THREE.Vector3(i === 0 ? -2.0 : 2.0, 4.4, i === 0 ? 1.3 : -1.3),
-          endPos: new THREE.Vector3(i === 0 ? -0.65 : 0.65, 0.42, (Math.random() - 0.5) * 0.55),
-          endEuler: new THREE.Euler(endEuler.x, endEuler.y + endYRot, endEuler.z),
-          spin: new THREE.Vector3(
-            (Math.random() > 0.5 ? 1 : -1) * (11 + Math.random() * 6),
-            (Math.random() > 0.5 ? 1 : -1) * (11 + Math.random() * 6),
-            (Math.random() > 0.5 ? 1 : -1) * (11 + Math.random() * 6)
-          )
-        };
-      })
+  /** Pick the dice up and rattle them until throwDice() or dropDice(). */
+  startShake() {
+    if (this.diceFlight) return;
+    if (this.diceShake) {
+      this.diceShake.expires = performance.now() + SHAKE_TIMEOUT_MS;
+      return;
+    }
+    this.diceShake = {
+      started: performance.now(),
+      expires: performance.now() + SHAKE_TIMEOUT_MS,
+      hand: HAND_HOME.clone(),
+      target: HAND_HOME.clone(),
+      energy: 0.55,
+      nextRattle: 0.2,
+      home: this.diceMeshes.map((d) => ({ position: d.position.clone(), quaternion: d.quaternion.clone() })),
+      spin: this.diceMeshes.map(() => new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize())
     };
+    this.focusDice();
+  }
+
+  /** Put the dice back down without rolling. */
+  dropDice() {
+    if (!this.diceShake) return;
+    const { home } = this.diceShake;
+    this.diceShake = null;
+    this.diceMeshes.forEach((die, i) => {
+      die.position.copy(home[i].position);
+      die.quaternion.copy(home[i].quaternion);
+    });
+    this.releaseCamera(0);
+  }
+
+  /** Where the dice are being held, so the throw starts from the hand. */
+  getHand() {
+    const hand = this.diceShake?.hand || HAND_HOME;
+    return { x: hand.x, z: hand.z };
+  }
+
+  /** Shake (at least briefly), throw, and resolve once both dice lie still. */
+  async throwDice(spec, values) {
+    this.startShake();
+    const wait = MIN_SHAKE_MS - (performance.now() - (this.diceShake?.started ?? 0));
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    if (this.disposed || !this.diceShake) return; // put down while waiting (left the game)
+
+    const plan = planThrow(spec, values);
+    const { diceMeshes } = this;
+    this.diceShake = null;
+    await new Promise((resolve) => {
+      this.diceFlight = {
+        plan,
+        started: performance.now(),
+        nextImpact: 0,
+        from: diceMeshes.map((d) => ({ position: d.position.clone(), quaternion: d.quaternion.clone() })),
+        // Background tabs stop drawing frames; the game still has to move on
+        fallback: setTimeout(() => this.finishThrow(), plan.duration * 1000 + 250),
+        resolve
+      };
+    });
+  }
+
+  finishThrow() {
+    const flight = this.diceFlight;
+    if (!flight) return;
+    clearTimeout(flight.fallback);
+    this.diceMeshes.forEach((die, i) => flight.plan.sample(i, flight.plan.duration, die));
+    this.diceFlight = null;
+    flight.resolve();
+  }
+
+  announceRoll(text) {
+    const mid = this.diceMeshes[0].position.clone().add(this.diceMeshes[1].position).multiplyScalar(0.5);
+    this.spawnFloatingText(mid.x, 1.1, mid.z, text, '#1d6b4a');
+  }
+
+  updateDice(dt) {
+    const now = performance.now();
+    if (this.diceShake) {
+      const shake = this.diceShake;
+      if (now > shake.expires) {
+        this.dropDice();
+        return;
+      }
+      const before = shake.hand.clone();
+      shake.hand.lerp(shake.target, 1 - Math.exp(-dt * 14));
+      const handSpeed = before.distanceTo(shake.hand) / Math.max(dt, 0.001);
+      const held = (now - shake.started) / 1000;
+      const goal = this.diceDrag ? Math.min(1, 0.25 + handSpeed / 9) : Math.min(1, 0.5 + held * 0.4);
+      shake.energy += (goal - shake.energy) * Math.min(1, dt * 6);
+
+      const gather = 1 - Math.exp(-dt * 16);
+      this.diceMeshes.forEach((die, i) => {
+        const phase = held * (17 + i * 3.1);
+        const side = i === 0 ? -1 : 1;
+        const jolt = shake.energy * 0.16;
+        die.position.lerp(
+          new THREE.Vector3(
+            shake.hand.x + side * 0.5 + Math.sin(phase * 1.13) * jolt * 0.5,
+            shake.hand.y + Math.sin(phase + i * 2.2) * jolt * 1.5,
+            shake.hand.z + Math.cos(phase * 0.87 + i) * jolt
+          ),
+          gather
+        );
+        die.rotateOnWorldAxis(shake.spin[i], dt * (4 + shake.energy * 13));
+      });
+
+      shake.nextRattle -= dt;
+      if (shake.nextRattle <= 0) {
+        this.onDiceRattle?.(shake.energy);
+        shake.nextRattle = (0.05 + Math.random() * 0.07) / (0.35 + shake.energy);
+        shake.spin.forEach((axis) => axis.set(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize());
+      }
+      return;
+    }
+
+    const flight = this.diceFlight;
+    if (!flight) return;
+    const t = (now - flight.started) / 1000;
+    const { plan } = flight;
+    while (flight.nextImpact < plan.impacts.length && plan.impacts[flight.nextImpact].t <= t) {
+      const hit = plan.impacts[flight.nextImpact++];
+      if (t - hit.t < 0.15) this.onDiceImpact?.(hit);
+    }
+    if (t >= plan.duration) {
+      this.finishThrow();
+      return;
+    }
+    // Leave the hand from wherever the shake had the dice
+    const blend = Math.min(1, t / 0.1);
+    this.diceMeshes.forEach((die, i) => {
+      plan.sample(i, t, die);
+      if (blend < 1) {
+        die.position.lerpVectors(flight.from[i].position, die.position.clone(), blend);
+        die.quaternion.slerpQuaternions(flight.from[i].quaternion, die.quaternion.clone(), blend);
+      }
+    });
   }
 
   spawnFloatingText(x, y, z, text, colorHex = '#10b981') {
@@ -1472,38 +1636,10 @@ export class BoardScene {
       }
       mesh.visible = !player.bankrupt;
 
+      // Normally already walked here by walkTokens(); this only catches direct state jumps
       if (mesh.userData.currentSpace !== player.position) {
-        const fromSpace = mesh.userData.currentSpace;
-        const toSpace = player.position;
-        const isTeleport =
-          gameState.lastMove?.playerId === player.id && gameState.lastMove?.teleport;
-
-        const queue = [];
-        if (isTeleport) {
-          queue.push(toSpace);
-        } else {
-          let step = fromSpace;
-          const dist = (toSpace - fromSpace + 40) % 40;
-          const maxSteps = dist <= 16 ? dist : 1;
-          if (maxSteps === 1 && dist > 16) {
-            queue.push(toSpace);
-          } else {
-            for (let i = 0; i < dist; i++) {
-              step = (step + 1) % 40;
-              queue.push(step);
-            }
-          }
-        }
-
-        mesh.userData.currentSpace = toSpace;
-        this.tokenAnim[player.id] = {
-          queue,
-          progress: 0,
-          fromPos: mesh.position.clone(),
-          toPos: this.getTokenWorldPos(queue[0], idx),
-          slotIndex: idx,
-          color: player.color
-        };
+        mesh.userData.currentSpace = player.position;
+        mesh.position.copy(this.getTokenWorldPos(player.position, idx));
       }
     });
 
@@ -1599,13 +1735,17 @@ export class BoardScene {
       }
     });
 
-    if (gameState.lastMove?.passedGo && gameState.lastMove.timestamp !== this.lastGoTimestamp) {
-      this.lastGoTimestamp = gameState.lastMove.timestamp;
-      const p = gameState.players.find((pl) => pl.id === gameState.lastMove.playerId);
-      const goLayout = getSpaceLayout(0);
-      this.spawnFloatingText(goLayout.x, 1.45, goLayout.z, `${p?.name || 'Player'} +$200!`, '#22c55e');
-      this.spawnParticles(goLayout.x, 0.5, goLayout.z, 0x22c55e, 22);
-    }
+    const reach = this.deeds.nearReach;
+    this.deeds.sync(gameState, this.viewerId, {
+      from: (spaceId) => {
+        const { x, z } = getSpaceLayout(spaceId);
+        return new THREE.Vector3(x, 0.3, z);
+      },
+      instant: this.freshBoard || this.reducedMotion
+    });
+    if (this.deeds.nearReach !== reach) this.reframe();
+
+    this.celebrateGo(gameState);
 
     if (
       gameState.lastRentFlight &&
@@ -1619,56 +1759,344 @@ export class BoardScene {
         gameState.lastRentFlight.amount
       );
     }
+
+    if (this.freshBoard) {
+      this.freshBoard = false;
+      this.clearEffects();
+    }
+  }
+
+  tokenPaths(gameState) {
+    return gameState.players
+      .map((player, slotIndex) => {
+        const mesh = this.tokenMeshes[player.id];
+        if (!mesh) return null;
+        const path = buildTokenPath(mesh.userData.currentSpace, player, gameState.lastMove);
+        return path.length ? { player, slotIndex, mesh, path } : null;
+      })
+      .filter(Boolean);
+  }
+
+  /** How long walkTokens() will take for this state, in ms. */
+  estimateWalkMs(gameState) {
+    const longest = Math.max(0, ...this.tokenPaths(gameState).map((p) => p.path.length));
+    return longest * hopSeconds(longest) * 1000;
+  }
+
+  /** Walk tokens to their squares in `gameState`, resolving once the last one is set down. */
+  walkTokens(gameState) {
+    const moves = this.tokenPaths(gameState);
+    if (!moves.length) return Promise.resolve();
+    const longest = Math.max(...moves.map((m) => m.path.length));
+    this.walk = { state: gameState, hop: hopSeconds(longest) };
+
+    moves.forEach(({ player, slotIndex, mesh, path }) => {
+      mesh.userData.currentSpace = player.position;
+      this.tokenAnim[player.id] = {
+        queue: path,
+        progress: 0,
+        fromPos: mesh.position.clone(),
+        toPos: this.getTokenWorldPos(path[0], slotIndex),
+        slotIndex,
+        color: player.color
+      };
+    });
+    return new Promise((resolve) => {
+      this.walk.resolve = resolve;
+      this.walk.fallback = setTimeout(() => this.finishWalk(), longest * this.walk.hop * 1000 + 400);
+    });
+  }
+
+  finishWalk() {
+    const { walk } = this;
+    if (!walk) return;
+    clearTimeout(walk.fallback);
+    walk.state.players.forEach((player, idx) => {
+      const mesh = this.tokenMeshes[player.id];
+      if (!mesh) return;
+      mesh.position.copy(this.getTokenWorldPos(player.position, idx));
+      mesh.rotation.x = 0;
+      delete this.tokenAnim[player.id];
+    });
+    this.walk = null;
+    walk.resolve();
+    this.releaseCamera(1500);
+  }
+
+  celebrateGo(gameState) {
+    const move = gameState.lastMove;
+    if (!move?.passedGo || move.timestamp === this.lastGoTimestamp) return;
+    this.lastGoTimestamp = move.timestamp;
+    const p = gameState.players.find((pl) => pl.id === move.playerId);
+    const go = getSpaceLayout(0);
+    this.spawnFloatingText(go.x, 1.45, go.z, `${p?.name || 'Player'} +$200!`, '#22c55e');
+    this.spawnParticles(go.x, 0.5, go.z, 0x22c55e, 22);
+  }
+
+  /** Drop any throw or walk in progress, e.g. when leaving a game. */
+  cancelMotion() {
+    this.dropDice();
+    this.finishThrow();
+    this.finishWalk();
+  }
+
+  /** Clear tokens so the next game starts with fresh pieces in the right places. */
+  resetTokens() {
+    this.cancelMotion();
+    Object.values(this.tokenMeshes).forEach((mesh) => this.scene.remove(mesh));
+    this.tokenMeshes = {};
+    this.tokenAnim = {};
+    this.deeds.clear();
+    this.activePlayerId = null;
+    this.freshBoard = true;
+  }
+
+  /** Setting up a saved game places everything at once; that is not news worth announcing. */
+  clearEffects() {
+    this.floatingTexts.forEach((ft) => {
+      ft.life = 0;
+    });
+    this.particles.forEach((pt) => {
+      pt.life = 0;
+    });
+    clearTimeout(this.cinematicReturnTimer);
+    this.setCameraMode(this.cameraMode);
+  }
+
+  takeCamera() {
+    this.userMovedCamera = true;
+    this.cameraGoalPos = null;
+  }
+
+  canDirectCamera() {
+    return this.cinematicEnabled && this.cameraMode === 'overview' && !this.userMovedCamera && !this.reducedMotion;
+  }
+
+  aimCamera(pos, target) {
+    if (!this.canDirectCamera()) return;
+    clearTimeout(this.cinematicReturnTimer);
+    this.cameraGoalPos = pos;
+    this.cameraGoalTarget = target;
+  }
+
+  focusDice() {
+    this.aimCamera(new THREE.Vector3(0, 12.2, 11.4), new THREE.Vector3(0, 0, 0.3));
+  }
+
+  releaseCamera(delay) {
+    if (!this.canDirectCamera()) return;
+    clearTimeout(this.cinematicReturnTimer);
+    this.cinematicReturnTimer = setTimeout(() => {
+      if (!this.disposed && this.canDirectCamera() && !this.diceShake && !this.diceFlight && !this.walk) {
+        this.setCameraMode('overview');
+      }
+    }, delay);
   }
 
   setCameraMode(mode) {
     this.cameraMode = mode;
+    this.userMovedCamera = false;
     if (mode === 'overview') {
-      this.cameraGoalPos = new THREE.Vector3(0, 15.2, 14.4);
-      this.cameraGoalTarget = new THREE.Vector3(0, 0, 0);
+      this.setCameraGoal(this.framePose(OVERVIEW_POS));
     } else if (mode === 'top') {
-      this.cameraGoalPos = new THREE.Vector3(0, 19.5, 0.01);
-      this.cameraGoalTarget = new THREE.Vector3(0, 0, 0);
+      this.setCameraGoal(this.framePose(new THREE.Vector3(0, 19.5, 0.01)));
     }
   }
 
-  onPointerMove(e) {
+  setCameraGoal({ pos, target }) {
+    this.cameraGoalPos = pos;
+    this.cameraGoalTarget = target;
+  }
+
+  /** `base` pulled back and slid just enough to show the board's full width and keep deeds clear of the HUD. */
+  framePose(base) {
+    const probe = this.camera.clone();
+    const height = this.container.clientHeight || window.innerHeight;
+    const screenAt = (x, z, pos, target) => {
+      probe.position.copy(pos);
+      probe.lookAt(target);
+      probe.updateMatrixWorld();
+      return new THREE.Vector3(x, 0, z).project(probe);
+    };
+    const screenY = (z, pos, target) => screenAt(0, z, pos, target).y;
+    const edge = BOARD_TOTAL / 2;
+    const farEdge = -edge;
+    const origin = new THREE.Vector3();
+    const top = Math.max(1 - (2 * (this.hudInsets.top + 8)) / height, screenY(farEdge, base, origin));
+    const near = this.deeds.nearReach || edge;
+    const bottom = this.deeds.nearReach
+      ? -1 + (2 * (this.hudInsets.bottom + 8)) / height
+      : Math.min(-1 + (2 * this.hudInsets.bottom) / height, screenY(edge, base, origin));
+
+    let pose = { pos: base.clone(), target: origin };
+    for (let zoom = 1; zoom <= 1.6; zoom += 0.02) {
+      for (let slide = 0; slide <= 3; slide += 0.15) {
+        const target = new THREE.Vector3(0, 0, slide);
+        pose = { pos: base.clone().multiplyScalar(zoom).add(target), target };
+        if (screenY(near, pose.pos, target) >= bottom) {
+          const fits = screenAt(edge, edge, pose.pos, target).x <= 1;
+          if (fits && screenY(farEdge, pose.pos, target) <= top) return pose;
+          break;
+        }
+      }
+    }
+    return pose;
+  }
+
+  /** Re-aim a standing view after the table or the window changes, unless someone moved it. */
+  reframe() {
+    if (this.userMovedCamera || this.cameraMode === 'follow') return;
+    if (this.diceShake || this.diceFlight || this.walk) return; // the camera returns by itself afterwards
+    this.setCameraMode(this.cameraMode);
+    if (this.reducedMotion && this.cameraGoalPos) {
+      this.camera.position.copy(this.cameraGoalPos);
+      this.controls.target.copy(this.cameraGoalTarget);
+    }
+  }
+
+  setHudInsets(top, bottom) {
+    if (this.hudInsets.top === top && this.hudInsets.bottom === bottom) return;
+    this.hudInsets = { top, bottom };
+    this.reframe();
+  }
+
+  /** The deed or square under the cursor, whichever is on top. */
+  pickSpace() {
+    const deeds = this.deeds.meshes.filter((m) => m.visible);
+    const [hit] = this.raycaster.intersectObjects([...this.tileMeshes, ...deeds], false);
+    if (!hit) return null;
+    const { spaceId } = hit.object.userData;
+    return { spaceId, isDeed: !this.tileMeshes.includes(hit.object) };
+  }
+
+  /** Where a space's deed (or its square, if it has none on the table) appears on the page. */
+  spaceScreenPoint(spaceId) {
+    const { x, z } = getSpaceLayout(spaceId);
+    const at = this.deeds.cards[spaceId]?.spot.pos.clone() ?? new THREE.Vector3(x, 0.15, z);
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    at.project(this.camera);
+    return {
+      x: rect.left + ((at.x + 1) / 2) * rect.width,
+      y: rect.top + ((1 - at.y) / 2) * rect.height
+    };
+  }
+
+  aimRay(e) {
     const rect = this.renderer.domElement.getBoundingClientRect();
     this.pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
     this.pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-
     this.raycaster.setFromCamera(this.pointer, this.camera);
-    const hits = this.raycaster.intersectObjects(this.tileMeshes, false);
-    if (hits.length > 0) {
-      this.hoveredSpaceId = hits[0].object.userData.spaceId;
-      this.renderer.domElement.style.cursor = 'pointer';
-    } else {
+  }
+
+  isOverDice() {
+    return this.diceGrabbable && this.raycaster.intersectObjects(this.diceMeshes, false).length > 0;
+  }
+
+  /** Point under the cursor at hand height, kept above the felt. */
+  handPoint() {
+    const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -HAND_HOME.y);
+    const hit = this.raycaster.ray.intersectPlane(plane, new THREE.Vector3());
+    if (!hit) return null;
+    hit.x = THREE.MathUtils.clamp(hit.x, -3.4, 3.4);
+    hit.z = THREE.MathUtils.clamp(hit.z, -3.4, 3.4);
+    return hit;
+  }
+
+  endDiceDrag() {
+    const drag = this.diceDrag;
+    this.diceDrag = null;
+    this.controls.enabled = true;
+    return drag;
+  }
+
+  onPointerCancel(e) {
+    this.pressing = false;
+    if (this.diceDrag?.pointerId !== e.pointerId) return;
+    this.endDiceDrag();
+    this.dropDice();
+    this.onDiceRelease?.(null);
+  }
+
+  onPointerMove(e) {
+    this.aimRay(e);
+    if (this.diceDrag) {
+      if (this.diceDrag.pointerId !== e.pointerId) return;
+      const at = this.handPoint();
+      if (at && this.diceShake) {
+        this.diceShake.target.copy(at);
+        this.diceShake.expires = performance.now() + SHAKE_TIMEOUT_MS;
+        this.diceDrag.trail.push({ t: performance.now(), x: at.x, z: at.z });
+        if (this.diceDrag.trail.length > 12) this.diceDrag.trail.shift();
+      }
+      return;
+    }
+    this.deeds.hoveredId = null;
+    if (this.pressing && e.buttons) {
+      const { x, y } = this.pointerDownPos;
+      if (Math.hypot(e.clientX - x, e.clientY - y) > 6) this.takeCamera();
+      return;
+    }
+    if (this.isOverDice()) {
       this.hoveredSpaceId = null;
       this.renderer.domElement.style.cursor = 'grab';
+      return;
     }
+
+    const hit = this.pickSpace();
+    this.hoveredSpaceId = hit && !hit.isDeed ? hit.spaceId : null;
+    if (hit?.isDeed) this.deeds.hoveredId = hit.spaceId;
+    this.renderer.domElement.style.cursor = hit ? 'pointer' : 'default';
   }
 
   onPointerDown(e) {
     this.pointerDownPos = { x: e.clientX, y: e.clientY };
-    this.cameraGoalPos = null;
+    this.pressing = true;
+    if (this.diceDrag) return;
+    this.aimRay(e);
+    if (e.button !== 0 || !this.isOverDice()) return;
+
+    // Picking the dice up: keep the camera controls out of this gesture
+    this.controls.enabled = false;
+    this.renderer.domElement.setPointerCapture(e.pointerId);
+    this.renderer.domElement.style.cursor = 'grabbing';
+    this.diceDrag = { pointerId: e.pointerId, trail: [] };
+    this.startShake();
+    const at = this.handPoint();
+    if (at) this.diceShake.target.copy(at);
+    this.onDiceGrab?.();
   }
 
   onPointerUp(e) {
+    this.pressing = false;
+    if (this.diceDrag) {
+      if (this.diceDrag.pointerId !== e.pointerId) return;
+      const { trail } = this.endDiceDrag();
+      this.renderer.domElement.style.cursor = 'default';
+      // Flick speed and direction over the last moments of the gesture
+      const now = performance.now();
+      const recent = trail.filter((p) => now - p.t < 130);
+      const release = { ...this.getHand() };
+      if (recent.length > 1) {
+        const a = recent[0];
+        const b = recent[recent.length - 1];
+        const dx = b.x - a.x;
+        const dz = b.z - a.z;
+        const speed = Math.hypot(dx, dz) / Math.max(0.016, (b.t - a.t) / 1000);
+        if (speed > 1.5) {
+          release.angle = Math.atan2(dx, -dz);
+          release.power = Math.min(1, speed / 22);
+        }
+      }
+      this.onDiceRelease?.(release);
+      return;
+    }
     const dx = e.clientX - this.pointerDownPos.x;
     const dy = e.clientY - this.pointerDownPos.y;
     if (Math.hypot(dx, dy) > 6) return;
 
-    const rect = this.renderer.domElement.getBoundingClientRect();
-    this.pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-    this.pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-
-    this.raycaster.setFromCamera(this.pointer, this.camera);
-    const hits = this.raycaster.intersectObjects(this.tileMeshes, false);
-    if (hits.length > 0 && this.onTileSelect) {
-      const spaceId = hits[0].object.userData.spaceId;
-      this.setSelectedSpace(spaceId);
-      this.onTileSelect(spaceId);
-    }
+    this.aimRay(e);
+    const hit = this.pickSpace();
+    if (hit) this.onTileSelect?.(hit.spaceId);
   }
 
   onResize() {
@@ -1676,15 +2104,18 @@ export class BoardScene {
     const w = this.container.clientWidth || window.innerWidth;
     const h = this.container.clientHeight || window.innerHeight;
     this.camera.aspect = w / h;
+    this.camera.fov = lensFor(w / h);
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
+    this.reframe();
   }
 
   animate() {
     if (this.disposed) return;
     requestAnimationFrame(() => this.animate());
 
-    const dt = Math.min(this.clock.getDelta(), 0.05);
+    const frameTime = Math.min(this.clock.getDelta(), 1);
+    const dt = Math.min(frameTime, 0.05);
     const t = this.clock.elapsedTime;
 
     // 0. Interactive 3D Tile Hover & Selection Elevation
@@ -1701,49 +2132,48 @@ export class BoardScene {
       this.selectionOutline.material.emissiveIntensity = 0.65 + Math.sin(t * 4.5) * 0.25;
     }
 
-    // 1. Token hopping with forward banking + squash & stretch
+    // 1. Tokens are lifted and set down square by square, in real time even on slow frames
     Object.entries(this.tokenAnim).forEach(([playerId, anim]) => {
       const mesh = this.tokenMeshes[playerId];
-      if (!mesh) return;
-      anim.progress += dt * 5.2;
-      if (anim.progress >= 1) {
+      if (!mesh || !this.walk) return;
+      anim.progress += frameTime / this.walk.hop;
+      while (anim.progress >= 1) {
+        const space = anim.queue.shift();
+        const isLast = anim.queue.length === 0;
         mesh.position.copy(anim.toPos);
-        mesh.scale.set(1, 1, 1);
-        mesh.rotation.x = 0;
-        mesh.rotation.z = 0;
-        anim.queue.shift();
-        if (anim.queue.length > 0) {
-          anim.progress = 0;
-          anim.fromPos = mesh.position.clone();
-          anim.toPos = this.getTokenWorldPos(anim.queue[0], anim.slotIndex);
-        } else {
-          this.spawnParticles(mesh.position.x, 0.35, mesh.position.z, anim.color, 12);
+        this.onTokenStep?.({ spaceId: space, isLast });
+        if (space === 0) this.celebrateGo(this.walk.state);
+        if (isLast) {
+          mesh.rotation.x = 0;
+          this.spawnParticles(mesh.position.x, 0.2, mesh.position.z, anim.color, 8);
           delete this.tokenAnim[playerId];
+          return;
         }
-      } else {
-        const p = anim.progress;
-        mesh.position.lerpVectors(anim.fromPos, anim.toPos, p);
-        const arc = Math.sin(p * Math.PI);
-        mesh.position.y = 0.15 + arc * 0.74;
-
-        // Face direction of travel + subtle forward pitch
-        const moveDx = anim.toPos.x - anim.fromPos.x;
-        const moveDz = anim.toPos.z - anim.fromPos.z;
-        if (Math.hypot(moveDx, moveDz) > 0.01) {
-          mesh.rotation.y = Math.atan2(moveDx, moveDz);
-        }
-        const stretch = 1 + arc * 0.12;
-        const squash = 1 - arc * 0.06;
-        mesh.scale.set(squash, stretch, squash);
+        anim.progress -= 1;
+        anim.fromPos = anim.toPos;
+        anim.toPos = this.getTokenWorldPos(anim.queue[0], anim.slotIndex);
+      }
+      const p = anim.progress;
+      const glide = p * p * (3 - 2 * p);
+      mesh.position.lerpVectors(anim.fromPos, anim.toPos, glide);
+      // Slow lift, quick drop
+      const arc = Math.sin(Math.pow(p, 0.8) * Math.PI);
+      const reach = Math.min(1.6, anim.fromPos.distanceTo(anim.toPos) * 0.42);
+      mesh.position.y = 0.15 + arc * Math.max(0.3, reach);
+      mesh.rotation.x = arc * 0.1;
+      const moveDx = anim.toPos.x - anim.fromPos.x;
+      const moveDz = anim.toPos.z - anim.fromPos.z;
+      if (Math.hypot(moveDx, moveDz) > 0.01) mesh.rotation.y = Math.atan2(moveDx, moveDz);
+      if (playerId === this.walk.state.lastMove?.playerId) {
+        const { x, z } = mesh.position;
+        this.aimCamera(new THREE.Vector3(x * 0.42, 11.6, z * 0.42 + 10.4), new THREE.Vector3(x * 0.5, 0, z * 0.5));
       }
     });
+    if (this.walk && Object.keys(this.tokenAnim).length === 0) this.finishWalk();
 
-    // Active player spotlight ring & gentle idle rotation
+    // Active player spotlight ring
     const activeMesh = this.activePlayerId ? this.tokenMeshes[this.activePlayerId] : null;
     if (activeMesh && activeMesh.visible) {
-      if (!this.tokenAnim[this.activePlayerId]) {
-        activeMesh.rotation.y = t * 1.1;
-      }
       if (this.activeRing) {
         this.activeRing.visible = true;
         this.activeRing.position.set(activeMesh.position.x, 0.16, activeMesh.position.z);
@@ -1767,46 +2197,10 @@ export class BoardScene {
       }
     }
 
-    // 2. Beveled Dice bounce + felt impact particles
-    if (this.diceAnim) {
-      this.diceAnim.elapsed += dt;
-      const p = Math.min(1, this.diceAnim.elapsed / this.diceAnim.duration);
-      const ease = 1 - Math.pow(1 - p, 3);
+    // 2. Dice: shaken in the hand, then thrown
+    this.updateDice(frameTime);
 
-      if (p > 0.42 && !this.lastBounceBurst) {
-        this.lastBounceBurst = true;
-        this.diceMeshes.forEach((die) => {
-          this.spawnParticles(die.position.x, 0.2, die.position.z, 0xfef3c7, 8);
-        });
-      }
-
-      this.diceMeshes.forEach((die, i) => {
-        const cfg = this.diceAnim.targets[i];
-        die.position.lerpVectors(cfg.startPos, cfg.endPos, ease);
-        const bounce = Math.abs(Math.sin(p * Math.PI * 2.5)) * (1 - p) * 2.4;
-        die.position.y = cfg.endPos.y + bounce;
-
-        if (p < 0.82) {
-          die.rotation.x += cfg.spin.x * dt;
-          die.rotation.y += cfg.spin.y * dt;
-          die.rotation.z += cfg.spin.z * dt;
-        } else {
-          const snap = (p - 0.82) / 0.18;
-          die.rotation.x = THREE.MathUtils.lerp(die.rotation.x, cfg.endEuler.x, snap);
-          die.rotation.y = THREE.MathUtils.lerp(die.rotation.y, cfg.endEuler.y, snap);
-          die.rotation.z = THREE.MathUtils.lerp(die.rotation.z, cfg.endEuler.z, snap);
-        }
-      });
-
-      if (p >= 1) {
-        this.diceMeshes.forEach((die, i) => {
-          const cfg = this.diceAnim.targets[i];
-          die.position.copy(cfg.endPos);
-          die.rotation.copy(cfg.endEuler);
-        });
-        this.diceAnim = null;
-      }
-    }
+    this.deeds.update(frameTime);
 
     // 3. Particles & ambient dust motes
     if (this.ambientMotes) {
@@ -1894,8 +2288,9 @@ export class BoardScene {
       this.camera.position.lerp(desired, 0.045);
       this.controls.target.lerp(targetPos, 0.08);
     } else if (this.cameraGoalPos && this.cameraGoalTarget) {
-      this.camera.position.lerp(this.cameraGoalPos, 0.07);
-      this.controls.target.lerp(this.cameraGoalTarget, 0.07);
+      const ease = 1 - Math.exp(-frameTime * 4.2);
+      this.camera.position.lerp(this.cameraGoalPos, ease);
+      this.controls.target.lerp(this.cameraGoalTarget, ease);
       if (this.camera.position.distanceTo(this.cameraGoalPos) < 0.08) {
         this.cameraGoalPos = null;
       }
@@ -1907,9 +2302,12 @@ export class BoardScene {
 
   dispose() {
     this.disposed = true;
+    this.cancelMotion();
+    this.deeds.dispose();
     window.removeEventListener('resize', this.boundResize);
-    this.renderer.domElement.removeEventListener('pointerdown', this.boundPointerDown);
+    this.renderer.domElement.removeEventListener('pointerdown', this.boundPointerDown, { capture: true });
     this.renderer.domElement.removeEventListener('pointerup', this.boundPointerUp);
+    this.renderer.domElement.removeEventListener('pointercancel', this.boundPointerCancel);
     this.renderer.domElement.removeEventListener('pointermove', this.boundPointerMove);
     this.controls.dispose();
     if (this.envRT) this.envRT.dispose();

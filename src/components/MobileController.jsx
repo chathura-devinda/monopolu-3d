@@ -15,8 +15,11 @@ import {
   ArrowUpCircle,
   LogOut
 } from 'lucide-react';
-import { BOARD_SPACES, COLOR_GROUPS, TOKEN_STYLES, applyBoardEdition, isOwnable } from '../game/boardData';
+import { BOARD_SPACES, COLOR_GROUPS, TOKEN_STYLES, applyBoardEdition, isOwnable, inkOnGroup } from '../game/boardData';
+import { DeedFace } from './DeedCard';
 import { buildRoomWsUrl, getDefaultWsUrl } from '../game/network';
+import { buzz, impactsToPattern } from '../game/haptics';
+import { useShakeToRoll } from '../game/useShakeToRoll';
 import {
   BANK_LOAN_AMOUNT,
   BANK_LOAN_REPAY,
@@ -50,13 +53,24 @@ export default function MobileController({ initialRoomCode = '' }) {
   const [tokenId, setTokenId] = useState('car');
   const [status, setStatus] = useState('');
   const [connected, setConnected] = useState(false);
+  const [connecting, setConnecting] = useState(false);
 
   const [playerId, setPlayerId] = useState(null);
   const [lobbyPlayers, setLobbyPlayers] = useState([]);
   const [gameState, setGameState] = useState(null);
+  const [openDeedId, setOpenDeedId] = useState(null);
   const [tab, setTab] = useState('play'); // 'play' | 'land' | 'trade' | 'taunt'
   const [showExitConfirm, setShowExitConfirm] = useState(false);
   const [chatText, setChatText] = useState('');
+
+  // The big screen takes a few seconds to throw the dice and walk the token. New states wait here
+  // for that long, so the phone never gives the result away early.
+  const [rolling, setRolling] = useState(false);
+  const [waiting, setWaiting] = useState(false);
+  const [thrown, setThrown] = useState(false); // let go, big screen has not answered yet
+  const [diceShown, setDiceShown] = useState(null);
+  const revealTimersRef = useRef(new Set());
+  const revealAtRef = useRef(0);
 
   // Trade form state
   const [tradeToId, setTradeToId] = useState('');
@@ -86,9 +100,63 @@ export default function MobileController({ initialRoomCode = '' }) {
       manualLeaveRef.current = true;
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       if (wsRef.current) wsRef.current.close();
+      clearReveals();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  function clearReveals() {
+    revealTimersRef.current.forEach(clearTimeout);
+    revealTimersRef.current.clear();
+    revealAtRef.current = 0;
+    setRolling(false);
+    setWaiting(false);
+    setThrown(false);
+    setDiceShown(null);
+  }
+
+  const revealLater = (fn, at) => {
+    const timer = setTimeout(() => {
+      revealTimersRef.current.delete(timer);
+      fn();
+    }, Math.max(0, at - performance.now()));
+    revealTimersRef.current.add(timer);
+  };
+
+  const receiveState = (state, extra) => {
+    if (state?.edition) applyBoardEdition(state.edition);
+    const { rollMs = 0, walkMs = 0, shakeMs = 0, impacts = [] } = extra?.timing || {};
+    const start = Math.max(performance.now(), revealAtRef.current);
+    const timingMs = rollMs + walkMs;
+    const end = start + timingMs;
+    revealAtRef.current = end;
+    if (extra?.dice || !timingMs) setThrown(false);
+    if (timingMs < 20 && start - performance.now() < 20) {
+      setGameState(state);
+      return;
+    }
+
+    setWaiting(true);
+    if (extra?.dice) {
+      const startRolling = () => {
+        setRolling(true);
+        buzz(impactsToPattern(impacts, shakeMs));
+      };
+      if (start > performance.now()) revealLater(startRolling, start);
+      else startRolling();
+      revealLater(() => {
+        setRolling(false);
+        setDiceShown(extra.dice);
+      }, start + rollMs);
+    }
+    revealLater(() => {
+      setGameState(state);
+      if (revealAtRef.current === end) {
+        setWaiting(false);
+        setDiceShown(null);
+      }
+    }, end);
+  };
 
   const connectAndJoin = (e, override = null) => {
     if (e) e.preventDefault();
@@ -107,21 +175,35 @@ export default function MobileController({ initialRoomCode = '' }) {
     }
 
     localStorage.setItem('monopolu_phone_name', cleanName);
+    setConnecting(true);
     setStatus('Connecting to host...');
 
-    if (wsRef.current) {
-      try {
-        wsRef.current.close();
-      } catch {
-        // Ignore close errors
-      }
-    }
-
+    const replaced = wsRef.current;
     const ws = new WebSocket(buildRoomWsUrl(serverUrl, cleanCode));
     wsRef.current = ws;
+    // Closed only once it is no longer current, so its close is not mistaken for a lost connection
+    replaced?.close();
+    const isCurrent = () => wsRef.current === ws;
+
+    const retry = () => {
+      if (reconnectAttemptsRef.current >= 5) return false;
+      const delay = Math.min(8000, 1000 * Math.pow(2, reconnectAttemptsRef.current));
+      reconnectAttemptsRef.current += 1;
+      setStatus(`Reconnecting (${reconnectAttemptsRef.current}/5)...`);
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = setTimeout(() => {
+        connectAndJoin(null, { roomCode: cleanCode, name: cleanName, tokenId: chosenToken });
+      }, delay);
+      return true;
+    };
+    const giveUp = (message) => {
+      setConnecting(false);
+      setPlayerId(null); // back to the join form
+      setStatus(message);
+    };
 
     ws.onopen = () => {
-      reconnectAttemptsRef.current = 0;
+      if (!isCurrent()) return;
       ws.send(
         JSON.stringify({
           type: 'join_phone',
@@ -132,23 +214,16 @@ export default function MobileController({ initialRoomCode = '' }) {
       );
     };
 
-    ws.onerror = () => {
-      setStatus('Connection lost. Retrying...');
-    };
-
+    // A failed connection also fires `close`, which does the retrying
     ws.onclose = () => {
+      if (!isCurrent()) return;
       setConnected(false);
-      if (!manualLeaveRef.current && reconnectAttemptsRef.current < 5) {
-        const delay = Math.min(8000, 1000 * Math.pow(2, reconnectAttemptsRef.current));
-        reconnectAttemptsRef.current += 1;
-        setStatus(`Reconnecting (${reconnectAttemptsRef.current}/5)...`);
-        reconnectTimerRef.current = setTimeout(() => {
-          connectAndJoin(null, { roomCode: cleanCode, name: cleanName, tokenId: chosenToken });
-        }, delay);
-      }
+      if (manualLeaveRef.current) return;
+      if (!retry()) giveUp('Could not reach the game. Check your Wi-Fi, then tap Join again.');
     };
 
     ws.onmessage = (evt) => {
+      if (!isCurrent()) return;
       let msg;
       try {
         msg = JSON.parse(evt.data);
@@ -157,6 +232,8 @@ export default function MobileController({ initialRoomCode = '' }) {
       }
 
       if (msg.type === 'room_joined') {
+        reconnectAttemptsRef.current = 0;
+        setConnecting(false);
         setConnected(true);
         setPlayerId(msg.playerId);
         setLobbyPlayers(msg.players || []);
@@ -169,25 +246,28 @@ export default function MobileController({ initialRoomCode = '' }) {
         } catch {
           // Ignore storage errors
         }
-        if (msg.state) {
-          if (msg.state.edition) applyBoardEdition(msg.state.edition);
-          setGameState(msg.state);
-        }
+        clearReveals();
+        if (msg.state) receiveState(msg.state);
+        else setGameState(null);
       } else if (msg.type === 'room_update') {
         setLobbyPlayers(msg.players || []);
-      } else if (msg.type === 'game_started' || msg.type === 'sync_state') {
-        if (msg.state?.edition) applyBoardEdition(msg.state.edition);
-        setGameState(msg.state);
+      } else if (msg.type === 'game_started') {
+        clearReveals();
+        receiveState(msg.state);
+      } else if (msg.type === 'sync_state') {
+        receiveState(msg.state, msg.extra);
       } else if (msg.type === 'error') {
+        // Coming straight back, the room can still think the old connection is live
+        if (override && /already in this room/i.test(msg.message) && retry()) return;
         manualLeaveRef.current = true;
-        setStatus(msg.message);
+        giveUp(msg.message);
       }
     };
   };
 
   const sendAction = (action, payload = {}) => {
     if (!wsRef.current || wsRef.current.readyState !== 1 || !playerId) return;
-    if (navigator.vibrate) navigator.vibrate(25);
+    buzz(25);
     wsRef.current.send(
       JSON.stringify({
         type: 'player_action',
@@ -202,7 +282,7 @@ export default function MobileController({ initialRoomCode = '' }) {
   const sendTaunt = (text) => {
     if (!wsRef.current || wsRef.current.readyState !== 1 || !text.trim()) return;
     const clean = text.trim().slice(0, 32);
-    if (navigator.vibrate) navigator.vibrate(20);
+    buzz(20);
     wsRef.current.send(
       JSON.stringify({
         type: 'chat_taunt',
@@ -234,7 +314,9 @@ export default function MobileController({ initialRoomCode = '' }) {
       }
       wsRef.current = null;
     }
+    clearReveals();
     setConnected(false);
+    setConnecting(false);
     setPlayerId(null);
     setLobbyPlayers([]);
     setGameState(null);
@@ -243,8 +325,46 @@ export default function MobileController({ initialRoomCode = '' }) {
     setStatus('');
   };
 
+  // Phones drop the connection when locked; pick it up at once when the player looks again
+  const rejoinNowRef = useRef(null);
+  rejoinNowRef.current = () => {
+    if (document.visibilityState !== 'visible' || !playerId || manualLeaveRef.current) return;
+    if (wsRef.current && wsRef.current.readyState <= 1) return;
+    reconnectAttemptsRef.current = 0;
+    connectAndJoin(null, { roomCode, name, tokenId });
+  };
+  useEffect(() => {
+    const onVisible = () => rejoinNowRef.current();
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, []);
+
+  const activePlayer = gameState ? getCurrentPlayer(gameState) : null;
+  const canRoll =
+    connected &&
+    !waiting &&
+    !thrown &&
+    activePlayer?.id === playerId &&
+    gameState?.phase === 'roll' &&
+    !gameState.pendingTrade;
+  const shake = useShakeToRoll({
+    enabled: canRoll,
+    onStart: () => sendAction('shake'),
+    onCancel: () => sendAction('shake_cancel'),
+    onRoll: (power) => {
+      sendAction('roll', { power });
+      setThrown(true);
+    }
+  });
+  useEffect(() => {
+    if (!thrown) return undefined;
+    // If the throw got lost on the way, hand the dice back
+    const timer = setTimeout(() => setThrown(false), 4000);
+    return () => clearTimeout(timer);
+  }, [thrown]);
+
   // --- JOIN SCREEN ---
-  if (!connected) {
+  if (!playerId) {
     return (
       <div className="phone-shell">
         <div className="phone-card" style={{ maxWidth: 420, margin: 'auto' }}>
@@ -316,11 +436,16 @@ export default function MobileController({ initialRoomCode = '' }) {
             </div>
 
             {status && (
-              <p style={{ fontSize: 12, color: '#fbbf24', textAlign: 'center', marginTop: 2 }}>{status}</p>
+              <p role="status" style={{ fontSize: 13, color: 'var(--amber)', textAlign: 'center', marginTop: 2 }}>{status}</p>
             )}
 
-            <button type="submit" className="btn btn-gold" style={{ width: '100%', padding: '14px', fontSize: 16, marginTop: 4 }}>
-              <Wifi size={18} /> Join Big Screen Game
+            <button
+              type="submit"
+              className="btn btn-gold"
+              disabled={connecting}
+              style={{ width: '100%', padding: '14px', fontSize: 16, marginTop: 4 }}
+            >
+              <Wifi size={18} /> {connecting ? 'Joining...' : 'Join Big Screen Game'}
             </button>
           </form>
         </div>
@@ -332,6 +457,11 @@ export default function MobileController({ initialRoomCode = '' }) {
   if (!gameState) {
     return (
       <div className="phone-shell">
+        {!connected && (
+          <div className="phone-offline" role="status">
+            {status || 'Reconnecting...'}
+          </div>
+        )}
         <div className="phone-card" style={{ maxWidth: 420, margin: 'auto', textAlign: 'center' }}>
           <div className="brand-badge font-display" style={{ display: 'inline-block', fontSize: 18, marginBottom: 10 }}>
             ROOM {roomCode.toUpperCase()}
@@ -411,6 +541,11 @@ export default function MobileController({ initialRoomCode = '' }) {
 
   return (
     <div className="phone-shell">
+      {!connected && (
+        <div className="phone-offline" role="status">
+          {status || 'Reconnecting...'}
+        </div>
+      )}
       {/* Sticky Player Status Header */}
       <div className="phone-header">
         <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
@@ -558,10 +693,10 @@ export default function MobileController({ initialRoomCode = '' }) {
               </div>
               <div style={{ display: 'flex', justifyContent: 'center', gap: 10, marginBottom: 10 }}>
                 <div className="die-chip" style={{ width: 46, height: 46, fontSize: 24 }}>
-                  {gameState.dice[0]}
+                  {rolling || thrown || shake.shaking ? '·' : (diceShown || gameState.dice)[0]}
                 </div>
                 <div className="die-chip" style={{ width: 46, height: 46, fontSize: 24 }}>
-                  {gameState.dice[1]}
+                  {rolling || thrown || shake.shaking ? '·' : (diceShown || gameState.dice)[1]}
                 </div>
                 {gameState.speedDie && (
                   <div
@@ -584,16 +719,45 @@ export default function MobileController({ initialRoomCode = '' }) {
                 )}
               </div>
 
+              {(waiting || thrown) && (
+                <p style={{ fontSize: 14, fontWeight: 700, color: 'var(--green)', padding: '12px 0' }}>
+                  {rolling || thrown ? '🎲 Watch the dice!' : 'Moving...'}
+                </p>
+              )}
+
               {/* Roll Button */}
-              {isMyTurn && gameState.phase === 'roll' && (
+              {isMyTurn && !waiting && !thrown && gameState.phase === 'roll' && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                   <button
                     className="btn btn-gold"
-                    style={{ width: '100%', padding: '18px', fontSize: 19, borderRadius: 14 }}
-                    onClick={() => sendAction('roll')}
+                    style={{
+                      width: '100%',
+                      padding: '18px',
+                      fontSize: 19,
+                      borderRadius: 14,
+                      touchAction: 'none',
+                      userSelect: 'none',
+                      WebkitUserSelect: 'none',
+                      WebkitTouchCallout: 'none'
+                    }}
+                    disabled={!canRoll}
+                    {...shake.buttonProps}
                   >
-                    <Dices size={24} /> ROLL 3D DICE
+                    <Dices size={24} /> {shake.shaking ? 'LET GO TO THROW!' : 'HOLD TO SHAKE'}
                   </button>
+                  {shake.motion === 'on' && (
+                    <p style={{ fontSize: 12, color: 'var(--muted)' }}>or shake your phone, then stop to throw</p>
+                  )}
+                  {shake.motion === 'ask' && (
+                    <button className="btn btn-sm" onClick={shake.enableMotion}>
+                      📳 Shake phone to roll
+                    </button>
+                  )}
+                  {shake.motion === 'denied' && (
+                    <p style={{ fontSize: 12, color: 'var(--muted)' }}>
+                      Motion access is off, so use the button to roll.
+                    </p>
+                  )}
 
                   {myPlayer?.inJail && (
                     <div style={{ display: 'flex', gap: 8 }}>
@@ -616,7 +780,7 @@ export default function MobileController({ initialRoomCode = '' }) {
               )}
 
               {/* Unowned Property Buy / Auction */}
-              {isMyTurn && gameState.phase === 'decision' && pendingSpace && (
+              {isMyTurn && !waiting && gameState.phase === 'decision' && pendingSpace && (
                 <div style={{ marginTop: 6 }}>
                   <div
                     style={{
@@ -650,7 +814,7 @@ export default function MobileController({ initialRoomCode = '' }) {
               )}
 
               {/* Chance / Community Chest Card */}
-              {isMyTurn && gameState.phase === 'card' && gameState.activeCard && (
+              {isMyTurn && !waiting && gameState.phase === 'card' && gameState.activeCard && (
                 <div style={{ marginTop: 6 }}>
                   <div style={{ fontSize: 12, fontWeight: 800, color: 'var(--gold)', marginBottom: 6 }}>
                     {gameState.activeCard.deck === 'chance' ? '❓ CHANCE CARD' : '💎 COMMUNITY CHEST'}
@@ -667,7 +831,7 @@ export default function MobileController({ initialRoomCode = '' }) {
               )}
 
               {/* End Turn */}
-              {isMyTurn && gameState.phase === 'decision' && !pendingSpace && (
+              {isMyTurn && !waiting && gameState.phase === 'decision' && !pendingSpace && (
                 <button
                   className="btn btn-gold"
                   style={{ width: '100%', padding: '16px', fontSize: 16, marginTop: 4 }}
@@ -742,15 +906,11 @@ export default function MobileController({ initialRoomCode = '' }) {
                 const monopoly = hasMonopoly(gameState, playerId, space.group);
                 return (
                   <div key={space.id} className="phone-card" style={{ padding: 0, overflow: 'hidden' }}>
-                    <div
-                      style={{
-                        background: COLOR_GROUPS[space.group]?.hex || '#475569',
-                        padding: '8px 12px',
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        fontWeight: 800,
-                        fontSize: 13
-                      }}
+                    <button
+                      className="deed-toggle"
+                      aria-expanded={openDeedId === space.id}
+                      onClick={() => setOpenDeedId(openDeedId === space.id ? null : space.id)}
+                      style={{ background: COLOR_GROUPS[space.group].hex, color: inkOnGroup(space.group) }}
                     >
                       <span>{space.name}</span>
                       <span>
@@ -762,9 +922,15 @@ export default function MobileController({ initialRoomCode = '' }) {
                           ? `🏠×${prop.houses}`
                           : monopoly
                           ? 'MONOPOLY'
-                          : `$${space.price}`}
+                          : `$${space.price}`}{' '}
+                        {openDeedId === space.id ? '▴' : '▾'}
                       </span>
-                    </div>
+                    </button>
+                    {openDeedId === space.id && (
+                      <div style={{ padding: '10px 12px 0' }}>
+                        <DeedFace space={space} state={gameState} />
+                      </div>
+                    )}
                     <div style={{ padding: 10, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                       {space.type === 'property' && (
                         <>

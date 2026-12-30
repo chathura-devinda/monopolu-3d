@@ -11,6 +11,11 @@ export const COLOR_GROUPS = {
   utility: { name: 'Utility', hex: '#A855F7', size: 2 }
 };
 
+/** Text colour that stays readable on a group's colour bar. */
+export function inkOnGroup(group) {
+  return ['lightblue', 'orange', 'yellow', 'green'].includes(group) ? '#18181b' : '#ffffff';
+}
+
 export const TOKEN_STYLES = [
   { id: 'crown', name: 'Royal Crown', color: '#F59E0B', accent: '#FEF3C7', emoji: '👑' },
   { id: 'car', name: 'GT Roadster', color: '#EF4444', accent: '#FEE2E2', emoji: '🏎️' },
