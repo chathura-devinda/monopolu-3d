@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Users, QrCode, Wifi, RotateCcw, ChevronRight, Camera } from 'lucide-react';
+import { Users, QrCode, Wifi, RotateCcw, ChevronRight, Camera, Download } from 'lucide-react';
 import { BOARD_EDITIONS } from '../game/boardData';
+import { useInstallPrompt } from '../game/useInstallPrompt';
+import InstallAppModal from './InstallAppModal';
 
 const EDITIONS = [
   { id: 'classic', label: 'Classic Avenue', img: '/images/edition-classic.jpg' },
@@ -28,6 +30,7 @@ export default function StartScreen({
 }) {
   const [bootDone, setBootDone] = useState(hasCompletedInitialBoot);
   const [progress, setProgress] = useState(hasCompletedInitialBoot ? 100 : 8);
+  const { isInstalled, isIOS, isIOSSafari, showGuide, closeGuide, triggerInstall } = useInstallPrompt();
 
   useEffect(() => {
     if (bootDone) return;
@@ -225,6 +228,21 @@ export default function StartScreen({
               </div>
               <ChevronRight size={17} className="title-menu-chevron" />
             </button>
+
+            {!isInstalled && (
+              <button
+                type="button"
+                className="title-menu-btn install"
+                onClick={triggerInstall}
+              >
+                <Download size={18} className="title-menu-icon" />
+                <div className="title-menu-copy">
+                  <strong>Install App</strong>
+                  <span>{isIOS ? 'Add to iPhone / iPad Home Screen' : 'Fast fullscreen app on Android & Desktop'}</span>
+                </div>
+                <ChevronRight size={17} className="title-menu-chevron" />
+              </button>
+            )}
           </nav>
         </div>
 
@@ -246,6 +264,10 @@ export default function StartScreen({
           </div>
         </div>
       </div>
+
+      {showGuide && (
+        <InstallAppModal isIOS={isIOS} isIOSSafari={isIOSSafari} onClose={closeGuide} />
+      )}
     </div>
   );
 }

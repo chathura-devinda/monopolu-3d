@@ -15,9 +15,12 @@ import {
   ArrowUpCircle,
   LogOut,
   QrCode,
-  ArrowLeft
+  ArrowLeft,
+  Download
 } from 'lucide-react';
 import QRScannerModal from './QRScannerModal';
+import InstallAppModal from './InstallAppModal';
+import { useInstallPrompt } from '../game/useInstallPrompt';
 import { DeedFace } from './DeedCard';
 import { BOARD_SPACES, COLOR_GROUPS, TOKEN_STYLES, applyBoardEdition, isOwnable, inkOnGroup } from '../game/boardData';
 import {
@@ -68,6 +71,14 @@ export default function MobileController({
 }) {
   const wsRef = useRef(null);
   const nameInputRef = useRef(null);
+  const {
+    isInstalled: isAppInstalled,
+    isIOS: isIOSDevice,
+    isIOSSafari: isIOSSafariBrowser,
+    showGuide: showInstallGuide,
+    closeGuide: closeInstallGuide,
+    triggerInstall: triggerAppInstall
+  } = useInstallPrompt();
   const manualLeaveRef = useRef(false);
   const reconnectTimerRef = useRef(null);
   const reconnectAttemptsRef = useRef(0);
@@ -716,12 +727,31 @@ export default function MobileController({
               <Wifi size={17} /> {connecting ? 'Joining...' : 'Join with Code'}
             </button>
           </form>
+
+          {!isAppInstalled && (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              style={{ width: '100%', marginTop: 10, color: 'var(--green)' }}
+              onClick={triggerAppInstall}
+            >
+              <Download size={14} /> {isIOSDevice ? 'Add to iPhone Home Screen' : 'Install App'}
+            </button>
+          )}
         </div>
 
         {showScanner && (
           <QRScannerModal
             onDetected={handleQRScanned}
             onClose={() => setShowScanner(false)}
+          />
+        )}
+
+        {showInstallGuide && (
+          <InstallAppModal
+            isIOS={isIOSDevice}
+            isIOSSafari={isIOSSafariBrowser}
+            onClose={closeInstallGuide}
           />
         )}
       </div>
