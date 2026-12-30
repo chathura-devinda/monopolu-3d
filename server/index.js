@@ -55,7 +55,8 @@ function broadcastAll(room, payload, excludeWs = null) {
     room.hostWs.send(raw);
   }
   for (const client of room.clients) {
-    if (client.ws !== excludeWs && client.ws.readyState === 1) {
+    // The host of an online game is also one of its players, so it is already covered above
+    if (client.ws !== excludeWs && client.ws !== room.hostWs && client.ws.readyState === 1) {
       client.ws.send(raw);
     }
   }

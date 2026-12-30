@@ -406,15 +406,26 @@ function DesktopHostApp() {
     });
   };
 
+  /** Who a message typed on this screen is from. Not simply whoever's turn it is. */
+  const chatSender = () => {
+    const { players, currentPlayerIndex } = gameState;
+    if (onlineRoom) {
+      // The shared screen in a phone game belongs to no single player
+      return players.find((p) => p.id === onlineRoom.myPlayerId) || { id: onlineRoom.myPlayerId, name: 'Big Screen' };
+    }
+    // One shared computer: the human whose turn it is, or the last one before an AI's turn
+    for (let back = 0; back < players.length; back++) {
+      const p = players[(currentPlayerIndex - back + players.length) % players.length];
+      if (!p.isAI && !p.bankrupt) return p;
+    }
+    return players.find((p) => !p.isAI) || { id: null, name: 'Big Screen' };
+  };
+
   // Send Live 3D Speech Bubble Taunt / Chat
   const sendTaunt = (text) => {
     if (!gameState || !text.trim()) return;
     const clean = text.trim().slice(0, 36);
-    const senderId = onlineRoom ? onlineRoom.myPlayerId : getCurrentPlayer(gameState)?.id;
-    const sender = gameState.players.find((p) => p.id === senderId) || getCurrentPlayer(gameState);
-
-    soundEngine.taunt();
-    sceneRef.current?.spawnSpeechBubble(sender.id, clean);
+    const sender = chatSender();
 
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN && onlineRoom) {
       wsRef.current.send(
@@ -426,9 +437,12 @@ function DesktopHostApp() {
           text: clean
         })
       );
+      // The room sends it back to everyone, this screen included, and it is shown then
+    } else {
+      soundEngine.taunt();
+      sceneRef.current?.spawnSpeechBubble(sender.id, clean);
+      appendChat(`💬 ${sender.name}: "${clean}"`);
     }
-
-    appendChat(`💬 ${sender.name}: "${clean}"`);
     setChatText('');
     setShowTaunts(false);
   };

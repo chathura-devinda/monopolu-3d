@@ -1323,12 +1323,12 @@ export class BoardScene {
   }
 
   spawnSpeechBubble(playerId, text) {
-    const token = this.tokenMeshes[playerId];
-    if (!token) return;
+    // Messages from the shared screen have no token, so they rise from the middle of the board
+    const from = this.tokenMeshes[playerId]?.position ?? new THREE.Vector3();
     const tex = createSpeechBubbleTexture(text);
     const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
     const sprite = new THREE.Sprite(mat);
-    sprite.position.set(token.position.x, token.position.y + 1.35, token.position.z);
+    sprite.position.set(from.x, from.y + 1.35, from.z);
     sprite.scale.set(2.9, 0.82, 1);
     sprite.renderOrder = 30;
     this.scene.add(sprite);
@@ -1336,7 +1336,7 @@ export class BoardScene {
       sprite,
       age: 0,
       life: 3.2,
-      startY: token.position.y + 1.35,
+      startY: from.y + 1.35,
       followPlayerId: playerId
     });
   }
