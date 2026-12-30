@@ -362,16 +362,27 @@ wss.on('connection', (ws) => {
       return;
     }
 
-    // 8. Explicit player leave
+    // 8. Explicit player leave (temporary step-away keeps seat; permanent=true removes player from game)
     if (msg.type === 'leave_room') {
       const room = rooms.get(msg.roomCode) || currentRoom;
       const targetId = msg.playerId || currentPlayerId;
       if (room && targetId && targetId !== '__HOST_DISPLAY__') {
-        if (!room.lastState) {
+        const existing = room.clients.find((cl) => cl.id === targetId);
+        if (msg.permanent || !room.lastState) {
           room.clients = room.clients.filter((c) => c.id !== targetId);
-        } else {
-          const c = room.clients.find((cl) => cl.id === targetId);
-          if (c) c.connected = false;
+          if (msg.permanent && room.lastState) {
+            broadcastAll(
+              room,
+              {
+                type: 'player_left_permanently',
+                playerId: targetId,
+                playerName: existing?.name || 'Player'
+              },
+              ws
+            );
+          }
+        } else if (existing) {
+          existing.connected = false;
         }
         broadcastAll(room, { type: 'room_update', players: getPlayersPayload(room) }, ws);
       }

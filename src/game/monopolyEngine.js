@@ -1121,6 +1121,133 @@ export function endTurn(prevState) {
   return state;
 }
 
+export function removePlayerFromGame(prevState, playerId) {
+  if (!prevState || !playerId) return prevState;
+  const idx = prevState.players.findIndex((p) => p.id === playerId);
+  if (idx === -1) return prevState;
+
+  const state = cloneState(prevState);
+  const removed = state.players[idx];
+  const wasCurrentTurn = idx === state.currentPlayerIndex;
+
+  // Return all owned properties to the Bank cleanly
+  for (const s of BOARD_SPACES) {
+    if (isOwnable(s) && state.properties[s.id]?.ownerId === playerId) {
+      state.properties[s.id] = { ownerId: null, houses: 0, mortgaged: false };
+    }
+  }
+
+  // Return held Get Out of Jail Free cards to deck in Official Rules
+  if (state.rulesMode === 'official' && (removed.jailCards || 0) > 0) {
+    for (let i = 0; i < removed.jailCards; i++) {
+      state.chanceDeck.push({
+        id: `returned-leave-${Date.now()}-${i}`,
+        text: 'Get Out of Jail Free! Keep this card until needed.',
+        action: 'jailcard'
+      });
+    }
+  }
+
+  // Cancel any pending trade involving the departing player
+  if (
+    state.pendingTrade &&
+    (state.pendingTrade.fromId === playerId || state.pendingTrade.toId === playerId)
+  ) {
+    state.pendingTrade = null;
+  }
+
+  // Remove the player from turn order
+  state.players.splice(idx, 1);
+
+  if (state.players.length === 0) {
+    return state;
+  }
+
+  // Keep currentPlayerIndex pointing at the correct next player
+  if (idx < state.currentPlayerIndex) {
+    state.currentPlayerIndex -= 1;
+  } else if (wasCurrentTurn) {
+    state.currentPlayerIndex = state.currentPlayerIndex % state.players.length;
+    if (state.players[state.currentPlayerIndex]?.bankrupt) {
+      for (let i = 0; i < state.players.length; i++) {
+        const cand = (state.currentPlayerIndex + i) % state.players.length;
+        if (!state.players[cand].bankrupt) {
+          state.currentPlayerIndex = cand;
+          break;
+        }
+      }
+    }
+    state.pendingPurchase = null;
+    state.activeCard = null;
+    state.canRollAgain = false;
+    state.doublesCount = 0;
+    if (state.phase !== 'auction' && state.phase !== 'gameover') {
+      state.phase = 'roll';
+    }
+  }
+
+  // Clean up active auction if one is running
+  if (state.auction) {
+    state.auction.passedIds = state.auction.passedIds.filter((id) => id !== playerId);
+    if (state.auction.highestBidderId === playerId) {
+      state.auction.highestBidderId = null;
+      state.auction.highestBid = 0;
+    }
+    const remaining = state.players.filter(
+      (p) => !p.bankrupt && !state.auction.passedIds.includes(p.id)
+    );
+    if (
+      remaining.length === 0 ||
+      (remaining.length === 1 && remaining[0].id === state.auction.highestBidderId)
+    ) {
+      const space = BOARD_SPACES[state.auction.spaceId];
+      if (state.auction.highestBidderId) {
+        const winner = state.players.find((p) => p.id === state.auction.highestBidderId);
+        if (winner) {
+          winner.cash -= state.auction.highestBid;
+          winner.stats.propertiesBought += 1;
+          state.properties[space.id].ownerId = winner.id;
+          state.log = addLog(
+            state,
+            `🎉 ${winner.name} won the auction for ${space.name} at $${state.auction.highestBid}!`,
+            'good'
+          );
+        }
+      }
+      state.auction = null;
+      if (state.phase !== 'gameover') state.phase = wasCurrentTurn ? 'roll' : 'decision';
+    } else {
+      state.auction.currentBidderIndex =
+        state.auction.currentBidderIndex % state.players.length;
+      for (let i = 0; i < state.players.length; i++) {
+        const cand = (state.auction.currentBidderIndex + i) % state.players.length;
+        const p = state.players[cand];
+        if (!p.bankrupt && !state.auction.passedIds.includes(p.id)) {
+          state.auction.currentBidderIndex = cand;
+          break;
+        }
+      }
+    }
+  }
+
+  state.log = addLog(
+    state,
+    `🚪 ${removed.name} permanently left the game. Their properties returned to the Bank.`,
+    'warn'
+  );
+
+  // Check if only 1 active player remains -> declare winner
+  const alive = getActivePlayers(state);
+  if (alive.length === 1 && state.phase !== 'gameover') {
+    state.phase = 'gameover';
+    state.winnerId = alive[0].id;
+    state.wealthHistory = recordWealthSnapshot(state, state.turnNumber);
+    state.log = addLog(state, `🏆 ${alive[0].name} WINS MONOPOLU 3D!`, 'win');
+  }
+
+  return state;
+}
+
 export function evaluateAITrade(state, trade) {
   let aiGain = (Number(trade.offerCash) || 0) + (Number(trade.offerJailCards) || 0) * 50;
   let aiLoss = (Number(trade.requestCash) || 0) + (Number(trade.requestJailCards) || 0) * 50;

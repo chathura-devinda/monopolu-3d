@@ -537,7 +537,7 @@ export default function MobileController({
     setChatText('');
   };
 
-  const handleLeaveGame = () => {
+  const handleLeaveGame = (permanent = false) => {
     manualLeaveRef.current = true;
     pendingActionRef.current = null;
     sessionInfoRef.current = null;
@@ -553,7 +553,8 @@ export default function MobileController({
             JSON.stringify({
               type: 'leave_room',
               roomCode: roomCode.trim().toUpperCase(),
-              playerId
+              playerId,
+              permanent: Boolean(permanent)
             })
           );
         }
@@ -1593,12 +1594,15 @@ export default function MobileController({
             <h3 className="font-display" style={{ fontSize: 20, color: 'var(--gold)', marginBottom: 6 }}>
               Leave Game?
             </h3>
-            <p style={{ fontSize: 12, color: 'var(--ink-soft)', marginBottom: 14 }}>
-              You can rejoin room <strong>{roomCode.toUpperCase()}</strong> later using the same name.
+            <p style={{ fontSize: 12, color: 'var(--ink-soft)', marginBottom: 14, lineHeight: 1.45 }}>
+              Step away to rejoin room <strong>{roomCode.toUpperCase()}</strong> later, or leave permanently (your properties return to the Bank).
             </p>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <button className="btn btn-red" style={{ width: '100%' }} onClick={handleLeaveGame}>
-                <LogOut size={14} /> Exit Controller
+              <button className="btn btn-gold" style={{ width: '100%' }} onClick={() => handleLeaveGame(false)}>
+                Step Away (Rejoin Later)
+              </button>
+              <button className="btn btn-red" style={{ width: '100%' }} onClick={() => handleLeaveGame(true)}>
+                <LogOut size={14} /> Leave Match Permanently
               </button>
               <button className="btn" style={{ width: '100%' }} onClick={() => setShowExitConfirm(false)}>
                 Cancel

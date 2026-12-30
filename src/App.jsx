@@ -51,7 +51,8 @@ import {
   executeTrade,
   setPendingTrade,
   declinePendingTrade,
-  endTurn
+  endTurn,
+  removePlayerFromGame
 } from './game/monopolyEngine';
 import {
   AI_PROFILES,
@@ -724,6 +725,15 @@ function DesktopHostApp({ onOpenPhoneController }) {
           setOnlinePlayers(msg.players);
         } else if (msg.type === 'player_action') {
           handlePhoneAction(msg.playerId, msg.action, msg.payload || {});
+        } else if (msg.type === 'player_left_permanently') {
+          const room = onlineRoomRef.current;
+          const st = gameStateRef.current;
+          if (room?.isHost && st) {
+            const next = removePlayerFromGame(st, msg.playerId);
+            if (next !== st) {
+              commitState(next);
+            }
+          }
         } else if (msg.type === 'room_closed') {
           manualRoomLeaveRef.current = true;
           activeSessionMetaRef.current = null;
@@ -1124,7 +1134,8 @@ function DesktopHostApp({ onOpenPhoneController }) {
               JSON.stringify({
                 type: room.isHost ? 'close_room' : 'leave_room',
                 roomCode: room.code,
-                playerId: room.myPlayerId
+                playerId: room.myPlayerId,
+                permanent: !room.isHost
               })
             );
           }
@@ -1715,7 +1726,40 @@ function DesktopHostApp({ onOpenPhoneController }) {
                           </span>
                         )}
                       </div>
-                      <span className="cash-val">${p.cash}</span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <span className="cash-val">${p.cash}</span>
+                        {(!onlineRoom || onlineRoom.isHost) &&
+                          p.id !== onlineRoom?.myPlayerId &&
+                          gameState.players.length > 2 &&
+                          gameState.phase !== 'gameover' && (
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost"
+                              style={{ padding: '1px 5px', fontSize: 12, lineHeight: 1, color: 'var(--muted)' }}
+                              title={`Remove ${p.name} from match`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (!window.confirm(`Remove ${p.name} permanently? Their properties return to the Bank.`)) return;
+                                const next = removePlayerFromGame(gameStateRef.current, p.id);
+                                if (next !== gameStateRef.current) {
+                                  if (wsRef.current?.readyState === 1 && onlineRoom) {
+                                    wsRef.current.send(
+                                      JSON.stringify({
+                                        type: 'leave_room',
+                                        roomCode: onlineRoom.code,
+                                        playerId: p.id,
+                                        permanent: true
+                                      })
+                                    );
+                                  }
+                                  commitState(next);
+                                }
+                              }}
+                            >
+                              ×
+                            </button>
+                          )}
+                      </div>
                     </div>
 
                     <div className="player-meta">

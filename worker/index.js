@@ -469,13 +469,24 @@ export class GameRoom extends DurableObject {
       return;
     }
 
-    // 8. Explicit player leave (only removes in lobby; during game marks offline so seat stays intact)
+    // 8. Explicit player leave (temporary step-away keeps seat; permanent=true deletes player & notifies host)
     if (msg.type === 'leave_room') {
       const targetId = msg.playerId || att.playerId;
       if (targetId && targetId !== '__HOST_DISPLAY__') {
         const lastState = this.getMeta('lastState', null);
-        if (!lastState) {
+        const existingRow = this.getPlayersRows().find((r) => r.id === targetId);
+        if (msg.permanent || !lastState) {
           this.ctx.storage.sql.exec('DELETE FROM players WHERE id = ?', targetId);
+          if (msg.permanent && lastState) {
+            this.broadcast(
+              {
+                type: 'player_left_permanently',
+                playerId: targetId,
+                playerName: existingRow?.name || 'Player'
+              },
+              ws
+            );
+          }
         } else {
           this.ctx.storage.sql.exec('UPDATE players SET connected = 0 WHERE id = ?', targetId);
         }
