@@ -88,6 +88,7 @@ import StatsModal, { computeMVPAwards } from './components/StatsModal';
 import QRJoinPanel from './components/QRJoinPanel';
 
 const MobileController = lazy(() => import('./components/MobileController'));
+const OmiGame = lazy(() => import('./components/OmiGame'));
 
 const AUTOSAVE_KEY = 'monopolu3d_autosave_v2';
 
@@ -121,7 +122,7 @@ const THEMES = [
   { id: 'daylight', label: 'Day' }
 ];
 
-function DesktopHostApp({ onOpenPhoneController }) {
+function DesktopHostApp({ onOpenPhoneController, onOpenCardGame }) {
   const canvasRef = useRef(null);
   const sceneRef = useRef(null);
   const wsRef = useRef(null);
@@ -1517,6 +1518,7 @@ function DesktopHostApp({ onOpenPhoneController }) {
           savedRoomSession={savedRoomSession}
           onRejoinRoom={(sess) => reconnectUsingSessionMeta(sess)}
           onOpenPhoneScanner={onOpenPhoneController}
+          onOpenCardGame={onOpenCardGame}
           onSelectMode={(mode, edition = 'classic') => {
             setLobbyInit({ mode, edition });
             setPreGameScreen('lobby');
@@ -2521,6 +2523,15 @@ export default function App() {
     }
     return { active: false, roomCode: '', autoScan: false };
   });
+  const [activeCardGame, setActiveCardGame] = useState(null); // null | 'omi'
+
+  if (activeCardGame === 'omi') {
+    return (
+      <Suspense fallback={<div style={{ padding: 32, textAlign: 'center', color: '#f8f5ee' }}>Loading Omi 3D...</div>}>
+        <OmiGame onExit={() => setActiveCardGame(null)} />
+      </Suspense>
+    );
+  }
 
   if (controllerView.active) {
     return (
@@ -2545,6 +2556,7 @@ export default function App() {
         onOpenPhoneController={() =>
           setControllerView({ active: true, roomCode: '', autoScan: true })
         }
+        onOpenCardGame={(gameId) => setActiveCardGame(gameId)}
       />
     </Suspense>
   );

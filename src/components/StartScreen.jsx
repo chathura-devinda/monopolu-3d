@@ -26,6 +26,7 @@ export default function StartScreen({
   savedRoomSession,
   onRejoinRoom,
   onOpenPhoneScanner,
+  onOpenCardGame,
   onSelectMode
 }) {
   const [bootDone, setBootDone] = useState(hasCompletedInitialBoot);
@@ -126,6 +127,28 @@ export default function StartScreen({
       <div className="title-content">
         {/* Left Main Menu Column */}
         <div className="title-left">
+          {/* 3D Game Parlor Switcher */}
+          {onOpenCardGame && (
+            <div className="parlor-games-row" role="group" aria-label="Game Parlor">
+              <button type="button" className="parlor-game-pill active">
+                Monopoly 3D
+              </button>
+              <button
+                type="button"
+                className="parlor-game-pill new"
+                onClick={() => onOpenCardGame('omi')}
+              >
+                Omi 3D <span className="parlor-badge">NEW</span>
+              </button>
+              <button type="button" className="parlor-game-pill soon" disabled title="Coming next">
+                Find Beggar
+              </button>
+              <button type="button" className="parlor-game-pill soon" disabled title="Coming next">
+                Juice
+              </button>
+            </div>
+          )}
+
           <div className="title-stamp">
             <span>MONOPOLU</span>
             <small>3D</small>
