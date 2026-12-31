@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import QRScannerModal from './QRScannerModal';
 import InstallAppModal from './InstallAppModal';
+import OmiPhoneController from './OmiPhoneController';
 import { useInstallPrompt } from '../game/useInstallPrompt';
 import { DeedFace } from './DeedCard';
 import { BOARD_SPACES, COLOR_GROUPS, TOKEN_STYLES, applyBoardEdition, isOwnable, inkOnGroup } from '../game/boardData';
@@ -821,6 +822,20 @@ export default function MobileController({
           </button>
         </div>
       </div>
+    );
+  }
+
+  // --- OMI 3D PRIVATE-HAND PHONE CONTROLLER ---
+  if (gameState.game === 'omi') {
+    return (
+      <OmiPhoneController
+        gameState={gameState}
+        playerId={playerId}
+        roomCode={roomCode.toUpperCase()}
+        connected={connected}
+        onAction={sendAction}
+        onLeave={() => handleLeaveGame(false)}
+      />
     );
   }
 
