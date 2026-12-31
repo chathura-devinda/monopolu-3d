@@ -279,8 +279,10 @@ export default function OmiGame({ onExit }) {
   const startLocalGame = () => {
     setOnlineRoom(null);
     const initial = createInitialOmiState();
+    stateRef.current = initial;
+    setState(initial);
     setMode('playing');
-    setTimeout(() => runShuffleAndDeal(initial, 4), 80);
+    setTimeout(() => runShuffleAndDeal(initial, 4), 60);
   };
 
   // Start QR Party / Online match (auto-fills empty seats up to 4 with AI bots!)
@@ -314,11 +316,13 @@ export default function OmiGame({ onExit }) {
     }
 
     const initial = createInitialOmiState(configs);
+    stateRef.current = initial;
+    setState(initial);
     setMode('playing');
     wsRef.current.send(
       JSON.stringify({ type: 'start_game', roomCode: onlineRoom.code, state: initial })
     );
-    setTimeout(() => runShuffleAndDeal(initial, 4), 100);
+    setTimeout(() => runShuffleAndDeal(initial, 4), 80);
   };
 
   const leaveRoom = () => {
@@ -421,7 +425,7 @@ export default function OmiGame({ onExit }) {
   };
 
   // --- LOBBY SCREEN (Local / Phone QR Party / Online Room) ---
-  if (mode === 'lobby') {
+  if (mode === 'lobby' || !state) {
     return (
       <div style={{ position: 'fixed', inset: 0, overflow: 'hidden', background: '#13221c' }}>
         <div ref={canvasRef} className="canvas-host" />

@@ -52,6 +52,10 @@ class AppErrorBoundary extends React.Component {
 
   render() {
     if (this.state.hasError) {
+      const isChunkErr =
+        /Failed to fetch dynamically imported module|Importing a module script failed/i.test(
+          String(this.state.message || '')
+        );
       return (
         <div
           style={{
@@ -66,7 +70,7 @@ class AppErrorBoundary extends React.Component {
         >
           <div
             style={{
-              maxWidth: 380,
+              maxWidth: 400,
               width: '100%',
               background: '#f8f5ee',
               borderRadius: 16,
@@ -77,10 +81,12 @@ class AppErrorBoundary extends React.Component {
             }}
           >
             <h2 style={{ fontSize: 18, fontWeight: 800, marginBottom: 8 }}>
-              A new version is ready
+              {isChunkErr ? 'A new version is ready' : 'Something went wrong'}
             </h2>
-            <p style={{ fontSize: 13, color: '#4a4741', lineHeight: 1.5, marginBottom: 16 }}>
-              Please reload to continue. Your match and room session will reconnect automatically.
+            <p style={{ fontSize: 13, color: '#4a4741', lineHeight: 1.5, marginBottom: 14 }}>
+              {isChunkErr
+                ? 'Please reload to continue. Your match and room session will reconnect automatically.'
+                : this.state.message || 'An unexpected error occurred while rendering.'}
             </p>
             <button
               type="button"
